@@ -1,0 +1,819 @@
+#include "motor_control.h"
+#include "config.h"
+#include "display.h"
+#include "neokey.h"
+#include "differential_joint.h"
+
+// Global flag to interrupt current motor command
+volatile bool interruptCommand = false;
+volatile bool commandRunning = false;
+String pendingCommand = "";
+unsigned long lastXBeeCommand = 0;
+
+// Encoder freeze detection
+static double last_encoder_m1 = 0.0;
+static double last_encoder_m2 = 0.0;
+static unsigned long last_encoder_check_time = 0;
+static int encoder_freeze_count = 0;
+static const int ENCODER_FREEZE_THRESHOLD = 50;  // 50 consecutive readings without change = frozen
+
+bool checkEncoderMovement() {
+  double current_m1 = moteus1.last_result().values.abs_position;
+  double current_m2 = moteus2.last_result().values.abs_position;
+  
+  unsigned long current_time = millis();
+  
+  // Check every 100ms
+  if (current_time - last_encoder_check_time < 100) {
+    return true;  // Not time to check yet
+  }
+  
+  // Check if encoders have changed
+  bool m1_changed = (abs(current_m1 - last_encoder_m1) > 0.0001);
+  bool m2_changed = (abs(current_m2 - last_encoder_m2) > 0.0001);
+  
+  if (!m1_changed || !m2_changed) {
+    encoder_freeze_count++;
+    
+    if (encoder_freeze_count >= ENCODER_FREEZE_THRESHOLD) {
+      Serial.println(F("\n*** ENCODER FREEZE ERROR ***"));
+      if (!m1_changed) {
+        Serial.print(F("M1 encoder stuck at: "));
+        Serial.print(current_m1, 4);
+        Serial.println(F(" (measures Axis2)"));
+      }
+      if (!m2_changed) {
+        Serial.print(F("M2 encoder stuck at: "));
+        Serial.print(current_m2, 4);
+        Serial.println(F(" (measures Axis1)"));
+      }
+      Serial.println(F("Check: 1) Encoder connection 2) Gear slippage 3) CAN communication"));
+      Serial.println(F("***************************\n"));
+      
+      displayDebug("ENC FREEZE!");
+      
+      encoder_freeze_count = 0;  // Reset to avoid spam
+      return false;
+    }
+  } else {
+    // At least one encoder changed, reset counter
+    encoder_freeze_count = 0;
+  }
+  
+  last_encoder_m1 = current_m1;
+  last_encoder_m2 = current_m2;
+  last_encoder_check_time = current_time;
+  
+  return true;
+}
+
+// Helper function to get current joint positions from encoders
+JointPosition getCurrentJointPosition() {
+  // Check for frozen encoders
+  checkEncoderMovement();
+  EncoderPosition encoders;
+  encoders.encoder1 = moteus1.last_result().values.abs_position;  // M1 encoder → Axis2
+  encoders.encoder2 = moteus2.last_result().values.abs_position;  // M2 encoder → Axis1
+  return encodersToJoints(encoders);
+}
+
+void printDiagnostics() {
+  const auto& v1 = moteus1.last_result().values;
+  const auto& v2 = moteus2.last_result().values;
+  
+  // Get joint positions
+  JointPosition joints = getCurrentJointPosition();
+  
+  Serial.print(F("Axis1="));
+  Serial.print(joints.axis1, 4);
+  Serial.print(F(" Axis2="));
+  Serial.print(joints.axis2, 4);
+  Serial.print(F(" | M1_temp="));
+  Serial.print(v1.motor_temperature, 1);
+  Serial.print(F("°C M2_temp="));
+  Serial.print(v2.motor_temperature, 1);
+  Serial.println(F("°C"));
+}
+
+void checkMotorTemperature() {
+  static unsigned long lastTempCheckTime = 0;
+  unsigned long currentTime = millis();
+  
+  // Check temperature every 250ms
+  if (currentTime - lastTempCheckTime < 250) {
+    return;  // Not time to check yet
+  }
+  lastTempCheckTime = currentTime;
+  
+  const auto& v1 = moteus1.last_result().values;
+  const auto& v2 = moteus2.last_result().values;
+  
+  const float TEMP_LIMIT = 60.0;  // Temperature limit in Celsius
+  
+  if (v1.motor_temperature > TEMP_LIMIT) {
+    Serial.println(F(""));
+    Serial.println(F("!!! CRITICAL: MOTOR 1 OVERHEATING !!!"));
+    Serial.print(F("Temperature: "));
+    Serial.print(v1.motor_temperature, 1);
+    Serial.println(F("°C (Limit: 60°C)"));
+    Serial.println(F("STOPPING ALL MOTORS AND HALTING..."));
+    
+    displayError("MOTOR 1 OVERHEAT!");
+    
+    moteus1.SetStop();
+    moteus2.SetStop();
+    
+    while(true) {
+      // Halt - infinite loop
+      delay(1000);
+      Serial.println(F("HALTED: Motor 1 overheated. Reset required."));
+    }
+  }
+  
+  if (v2.motor_temperature > TEMP_LIMIT) {
+    Serial.println(F(""));
+    Serial.println(F("!!! CRITICAL: MOTOR 2 OVERHEATING !!!"));
+    Serial.print(F("Temperature: "));
+    Serial.print(v2.motor_temperature, 1);
+    Serial.println(F("°C (Limit: 60°C)"));
+    Serial.println(F("STOPPING ALL MOTORS AND HALTING..."));
+    
+    displayError("MOTOR 2 OVERHEAT!");
+    
+    moteus1.SetStop();
+    moteus2.SetStop();
+    
+    while(true) {
+      // Halt - infinite loop
+      delay(1000);
+      Serial.println(F("HALTED: Motor 2 overheated. Reset required."));
+    }
+  }
+}
+
+void printDiagnosticsAll() {
+  static unsigned long lastDiagnosticTime = 0;
+  unsigned long currentTime = millis();
+  
+  // Run at 100ms intervals (10Hz)
+  if (currentTime - lastDiagnosticTime >= 100) {
+    lastDiagnosticTime = currentTime;
+    
+    // Query format for all available data
+    Moteus::Query::Format query_fmt;
+    query_fmt.mode = Moteus::kInt8;
+    query_fmt.position = Moteus::kFloat;
+    query_fmt.velocity = Moteus::kFloat;
+    query_fmt.torque = Moteus::kFloat;
+    query_fmt.q_current = Moteus::kFloat;
+    query_fmt.d_current = Moteus::kFloat;
+    query_fmt.abs_position = Moteus::kFloat;
+    query_fmt.motor_temperature = Moteus::kFloat;
+    query_fmt.voltage = Moteus::kFloat;
+    query_fmt.temperature = Moteus::kFloat;
+    query_fmt.fault = Moteus::kInt8;
+    
+    // Query both motors
+    moteus1.SetQuery(&query_fmt);
+    moteus2.SetQuery(&query_fmt);
+    
+    const auto& v1 = moteus1.last_result().values;
+    const auto& v2 = moteus2.last_result().values;
+    
+    // Print Motor 1 data
+    Serial.println(F("=== MOTOR 1 ==="));
+    Serial.print(F("  Mode: "));
+    Serial.println(static_cast<int>(v1.mode));
+    Serial.print(F("  Position: "));
+    Serial.print(v1.position, 4);
+    Serial.println(F(" rev"));
+    Serial.print(F("  Velocity: "));
+    Serial.print(v1.velocity, 4);
+    Serial.println(F(" rev/s"));
+    Serial.print(F("  Torque: "));
+    Serial.print(v1.torque, 4);
+    Serial.println(F(" Nm"));
+    Serial.print(F("  Q Current: "));
+    Serial.print(v1.q_current, 3);
+    Serial.println(F(" A"));
+    Serial.print(F("  D Current: "));
+    Serial.print(v1.d_current, 3);
+    Serial.println(F(" A"));
+    Serial.print(F("  Abs Position (Encoder): "));
+    Serial.print(v1.abs_position, 6);
+    Serial.println(F(" rev"));
+    Serial.print(F("  Motor Temp: "));
+    Serial.print(v1.motor_temperature, 2);
+    Serial.println(F(" °C"));
+    Serial.print(F("  Voltage: "));
+    Serial.print(v1.voltage, 2);
+    Serial.println(F(" V"));
+    Serial.print(F("  Fault: "));
+    Serial.println(static_cast<int>(v1.fault));
+    
+    // Print Motor 2 data
+    Serial.println(F("=== MOTOR 2 ==="));
+    Serial.print(F("  Mode: "));
+    Serial.println(static_cast<int>(v2.mode));
+    Serial.print(F("  Position: "));
+    Serial.print(v2.position, 4);
+    Serial.println(F(" rev"));
+    Serial.print(F("  Velocity: "));
+    Serial.print(v2.velocity, 4);
+    Serial.println(F(" rev/s"));
+    Serial.print(F("  Torque: "));
+    Serial.print(v2.torque, 4);
+    Serial.println(F(" Nm"));
+    Serial.print(F("  Q Current: "));
+    Serial.print(v2.q_current, 3);
+    Serial.println(F(" A"));
+    Serial.print(F("  D Current: "));
+    Serial.print(v2.d_current, 3);
+    Serial.println(F(" A"));
+    Serial.print(F("  Abs Position (Encoder): "));
+    Serial.print(v2.abs_position, 6);
+    Serial.println(F(" rev"));
+    Serial.print(F("  Motor Temp: "));
+    Serial.print(v2.motor_temperature, 2);
+    Serial.println(F(" °C"));
+    Serial.print(F("  Voltage: "));
+    Serial.print(v2.voltage, 2);
+    Serial.println(F(" V"));
+    Serial.print(F("  Fault: "));
+    Serial.println(static_cast<int>(v2.fault));
+    Serial.println();
+  }
+}
+
+void oscillateJoints() {
+  commandRunning = true;
+  interruptCommand = false;
+  
+  if (DEBUG_SERIAL) {
+    Serial.println(F("=== Joint Oscillation Mode (Differential Control) ==="));
+    Serial.println(F("Axis1 and Axis2 oscillate independently - Type 'stop' to exit"));
+  }
+  displayDebug("Joint oscillate");
+  
+  // Query format to get abs_position (external encoder)
+  Moteus::Query::Format query_fmt;
+  query_fmt.mode = Moteus::kInt8;
+  query_fmt.position = Moteus::kFloat;
+  query_fmt.velocity = Moteus::kFloat;
+  query_fmt.abs_position = Moteus::kFloat;
+  query_fmt.fault = Moteus::kInt8;
+  
+  // Set query format for both motors
+  moteus1.SetQuery(&query_fmt);
+  moteus2.SetQuery(&query_fmt);
+  delay(50);
+  
+  // Get starting joint positions
+  JointPosition start_joints = getCurrentJointPosition();
+  
+  if (DEBUG_SERIAL) {
+    Serial.print(F("Start Axis1="));
+    Serial.print(start_joints.axis1, 4);
+    Serial.print(F(" Axis2="));
+    Serial.println(start_joints.axis2, 4);
+  }
+  
+  // Check if motors are in mode 11 (stuck at limits)
+  if ((int)moteus1.last_result().values.mode == 11 || 
+      (int)moteus2.last_result().values.mode == 11) {
+    Serial.println(F("*** ERROR: Motors in Mode 11 (stuck at limits) ***"));
+    Serial.println(F("Manually reposition motors away from limits first"));
+    commandRunning = false;
+    return;
+  }
+  
+  int loop_count = 0;
+  unsigned long start_time = millis();
+  
+  if (DEBUG_SERIAL) {
+    Serial.println(F("Using continuous sine wave velocity"));
+  }
+  
+  while (true) {
+    // Check NeoKey for button presses (especially STOP button)
+    static unsigned long lastNeoKeyCheck = 0;
+    unsigned long current_time = millis();
+    if (current_time - lastNeoKeyCheck >= 50) {  // Check every 50ms
+      uint8_t buttons = neokey.read();
+      // Check if STOP button (key 3) is pressed
+      if (buttons & (1 << KEY_STOP)) {
+        if (DEBUG_SERIAL) Serial.println(F("STOP button pressed during oscillation!"));
+        displayDebug("K: STOP!");
+        setKeyColor(KEY_STOP, COLOR_RED);
+        interruptCommand = true;
+        lastNeoKeyCheck = current_time;
+      }
+      lastNeoKeyCheck = current_time;
+    }
+    
+    // Check for interrupt command from serial input
+    if (Serial.available()) {
+      pendingCommand = Serial.readStringUntil('\n');
+      pendingCommand.trim();
+      interruptCommand = true;
+    }
+    
+    // Check for interrupt command
+    if (interruptCommand) {
+      if (DEBUG_SERIAL) Serial.println(F("Oscillation interrupted!"));
+      displayDebug("Interrupted!");
+      commandRunning = false;
+      interruptCommand = false;
+      moteus1.SetStop();
+      moteus2.SetStop();
+      
+      // Reset STOP key LED if it was the stop button
+      setKeyColor(KEY_STOP, COLOR_DIM_RED);
+      return;
+    }
+    
+    // Use sine wave velocity - joints oscillate independently
+    const auto time = millis() - start_time;
+    const double period_ms = 4000.0;  // 4 second period
+    const double max_joint_velocity = 0.5;  // Maximum joint velocity in rev/s
+    
+    // Calculate JOINT velocities using sine wave (Axis1 and Axis2 oscillate independently)
+    double vel_axis1 = max_joint_velocity * sin(2.0 * M_PI * time / period_ms);
+    double vel_axis2 = max_joint_velocity * sin(2.0 * M_PI * time / period_ms + M_PI);
+    
+    // Convert joint velocities to motor velocities using differential kinematics
+    MotorPosition motor_vels = jointVelocitiesToMotorVelocities(vel_axis1, vel_axis2);
+    
+    // Send velocity commands to motors
+    Moteus::PositionMode::Command pos_cmd1;
+    pos_cmd1.position = NaN;
+    pos_cmd1.velocity = motor_vels.motor1 * MOTOR1_DIRECTION;
+    
+    Moteus::PositionMode::Command pos_cmd2;
+    pos_cmd2.position = NaN;
+    pos_cmd2.velocity = motor_vels.motor2 * MOTOR2_DIRECTION;
+    
+    moteus1.SetPosition(pos_cmd1, &position_fmt);
+    moteus2.SetPosition(pos_cmd2, &position_fmt);
+    
+    loop_count++;
+    if (DEBUG_SERIAL && loop_count % 50 == 0) {
+      JointPosition current_joints = getCurrentJointPosition();
+      
+      Serial.print(F("time="));
+      Serial.print(time);
+      Serial.print(F(" | Axis1: pos="));
+      Serial.print(current_joints.axis1, 2);
+      Serial.print(F(" vel="));
+      Serial.print(vel_axis1, 2);
+      Serial.print(F(" | Axis2: pos="));
+      Serial.print(current_joints.axis2, 2);
+      Serial.print(F(" vel="));
+      Serial.println(vel_axis2, 2);
+    }
+    
+    delay(10);  // 100Hz control loop
+  }
+}
+
+void moveToJointPosition(double target_axis1, double target_axis2) {
+  commandRunning = true;
+  interruptCommand = false;
+  
+  // Normalize target positions to -0.5 to 0.5 range
+  target_axis1 = fmod(target_axis1 + 0.5, 1.0) - 0.5;
+  if (target_axis1 < -0.5) target_axis1 += 1.0;
+  else if (target_axis1 > 0.5) target_axis1 -= 1.0;
+  
+  target_axis2 = fmod(target_axis2 + 0.5, 1.0) - 0.5;
+  if (target_axis2 < -0.5) target_axis2 += 1.0;
+  else if (target_axis2 > 0.5) target_axis2 -= 1.0;
+  
+  if (DEBUG_SERIAL) {
+    Serial.println(F("=== Move to Joint Position (Differential Control) ==="));
+  }
+  
+  char buf[40];
+  snprintf(buf, sizeof(buf), "Tgt: A1=%.2f A2=%.2f", target_axis1, target_axis2);
+  displayDebug(buf);
+  
+  // Joint position stall detection - track last 10 readings (100ms @ 10ms loop)
+  const int STALL_BUFFER_SIZE = 10;
+  double last_axis1[STALL_BUFFER_SIZE];
+  double last_axis2[STALL_BUFFER_SIZE];
+  for (int i = 0; i < STALL_BUFFER_SIZE; i++) {
+    last_axis1[i] = -999;
+    last_axis2[i] = -999;
+  }
+  int reading_index = 0;
+  
+  // Query format to get abs_position (external encoder)
+  Moteus::Query::Format query_fmt;
+  query_fmt.mode = Moteus::kInt8;
+  query_fmt.position = Moteus::kFloat;
+  query_fmt.velocity = Moteus::kFloat;
+  query_fmt.abs_position = Moteus::kFloat;
+  query_fmt.trajectory_complete = Moteus::kInt8;
+  
+  // Get current positions
+  moteus1.SetQuery(&query_fmt);
+  moteus2.SetQuery(&query_fmt);
+  
+  unsigned long query_start = millis();
+  while (millis() - query_start < 10) {}
+  
+  // Get current joint positions from encoders
+  JointPosition current_joints = getCurrentJointPosition();
+  
+  // Normalize current positions to -0.5 to 0.5 range
+  double current_axis1 = fmod(current_joints.axis1 + 0.5, 1.0) - 0.5;
+  if (current_axis1 < -0.5) current_axis1 += 1.0;
+  else if (current_axis1 > 0.5) current_axis1 -= 1.0;
+  
+  double current_axis2 = fmod(current_joints.axis2 + 0.5, 1.0) - 0.5;
+  if (current_axis2 < -0.5) current_axis2 += 1.0;
+  else if (current_axis2 > 0.5) current_axis2 -= 1.0;
+  
+  // Always print current and target for debugging
+  Serial.print(F("Current - Axis1="));
+  Serial.print(current_axis1, 4);
+  Serial.print(F(" Axis2="));
+  Serial.print(current_axis2, 4);
+  Serial.print(F(" | Target - Axis1="));
+  Serial.print(target_axis1, 4);
+  Serial.print(F(" Axis2="));
+  Serial.println(target_axis2, 4);
+  
+  // Calculate initial errors in JOINT SPACE
+  double joint_error1 = target_axis1 - current_axis1;
+  double joint_error2 = target_axis2 - current_axis2;
+  
+  // Handle wrap-around for joint errors
+  if (joint_error1 > 0.5) joint_error1 -= 1.0;
+  else if (joint_error1 < -0.5) joint_error1 += 1.0;
+  if (joint_error2 > 0.5) joint_error2 -= 1.0;
+  else if (joint_error2 < -0.5) joint_error2 += 1.0;
+  
+  if (DEBUG_SERIAL) {
+    Serial.print(F("Axis1 error="));
+    Serial.print(joint_error1, 4);
+    Serial.print(F(" | Axis2 error="));
+    Serial.println(joint_error2, 4);
+  }
+  
+  int loop_count = 0;
+  unsigned long start_time = millis();
+  unsigned long last_loop_time = millis();
+  
+  bool axis1_done = (abs(joint_error1) < TOLERANCE);
+  bool axis2_done = (abs(joint_error2) < TOLERANCE);
+  
+  // State tracking for stopping
+  int axis1_stop_count = 0;
+  int axis2_stop_count = 0;
+  double prev_error_axis1 = joint_error1;
+  double prev_error_axis2 = joint_error2;
+  
+  // Set high velocity and acceleration limits
+  position_cmd1.velocity_limit = 20.0;
+  position_cmd1.accel_limit = 10.0;
+  position_cmd1.maximum_torque = 6.0;
+  
+  position_cmd2.velocity_limit = 20.0;
+  position_cmd2.accel_limit = 10.0;
+  position_cmd2.maximum_torque = 6.0;
+  
+  while (true) {
+    unsigned long current_time = millis();
+    
+    // Check for encoder freeze (will print error if detected)
+    checkEncoderMovement();
+    
+    // Check NeoKey for button presses (especially STOP button)
+    static unsigned long lastNeoKeyCheck = 0;
+    if (current_time - lastNeoKeyCheck >= 50) {  // Check every 50ms
+      uint8_t buttons = neokey.read();
+      // Check if STOP button (key 3) is pressed
+      if (buttons & (1 << KEY_STOP)) {
+        if (DEBUG_SERIAL) Serial.println(F("STOP button pressed during movement!"));
+        displayDebug("K: STOP!");
+        setKeyColor(KEY_STOP, COLOR_RED);
+        interruptCommand = true;
+        lastNeoKeyCheck = current_time;
+      }
+      lastNeoKeyCheck = current_time;
+    }
+    
+    // Check for interrupt command from serial input
+    if (Serial.available()) {
+      pendingCommand = Serial.readStringUntil('\n');
+      pendingCommand.trim();
+      // Debug: print what caused interrupt
+      Serial.print(F("Serial input during movement: ["));
+      Serial.print(pendingCommand);
+      Serial.println(F("]"));
+      interruptCommand = true;
+    }
+    
+    // Check for interrupt command
+    if (interruptCommand) {
+      if (DEBUG_SERIAL) Serial.println(F("Movement interrupted!"));
+      displayDebug("Interrupted!");
+      commandRunning = false;
+      interruptCommand = false;
+      moteus1.SetStop();
+      moteus2.SetStop();
+      
+      // Reset STOP key LED if it was the stop button
+      setKeyColor(KEY_STOP, COLOR_DIM_RED);
+      return;
+    }
+    
+    // Only execute control loop at specified rate
+    if (current_time - last_loop_time >= LOOP_PERIOD_MS) {
+      last_loop_time = current_time;
+      
+      // Get current encoder positions
+      const bool got1 = moteus1.SetQuery(&query_fmt);
+      const bool got2 = moteus2.SetQuery(&query_fmt);
+      
+      if (got1 && got2) {
+        // Get current JOINT positions from encoders
+        JointPosition current_joints = getCurrentJointPosition();
+        
+        // Normalize current positions for consistent comparison
+        double norm_axis1 = fmod(current_joints.axis1 + 0.5, 1.0) - 0.5;
+        if (norm_axis1 < -0.5) norm_axis1 += 1.0;
+        else if (norm_axis1 > 0.5) norm_axis1 -= 1.0;
+        
+        double norm_axis2 = fmod(current_joints.axis2 + 0.5, 1.0) - 0.5;
+        if (norm_axis2 < -0.5) norm_axis2 += 1.0;
+        else if (norm_axis2 > 0.5) norm_axis2 -= 1.0;
+        
+        // Store normalized readings for stall detection
+        last_axis1[reading_index] = norm_axis1;
+        last_axis2[reading_index] = norm_axis2;
+        
+        // Check if joints are stuck (10 consecutive identical readings = 100ms frozen)
+        if (reading_index >= STALL_BUFFER_SIZE - 1) {
+          bool stuck1 = !axis1_done;
+          bool stuck2 = !axis2_done;
+          for (int i = 1; i < STALL_BUFFER_SIZE; i++) {
+            if (last_axis1[i] != last_axis1[0]) stuck1 = false;
+            if (last_axis2[i] != last_axis2[0]) stuck2 = false;
+          }
+          
+          // Calculate error with wrap-around
+          double error_dist1 = target_axis1 - norm_axis1;
+          double error_dist2 = target_axis2 - norm_axis2;
+          if (error_dist1 > 0.5) error_dist1 -= 1.0;
+          else if (error_dist1 < -0.5) error_dist1 += 1.0;
+          if (error_dist2 > 0.5) error_dist2 -= 1.0;
+          else if (error_dist2 < -0.5) error_dist2 += 1.0;
+          double error_distance1 = abs(error_dist1);
+          double error_distance2 = abs(error_dist2);
+          bool xbee_active = (millis() - lastXBeeCommand) < 5000;
+          
+          // Check Axis1 stall
+          if (stuck1 && error_distance1 > BRAKE_ZONE && !xbee_active) {
+            Serial.println(F(""));
+            Serial.println(F("!!! JOINT STALL DETECTED - AXIS 1 !!!"));
+            Serial.print(F("Target: "));
+            Serial.print(target_axis1, 6);
+            Serial.print(F(" | Current: "));
+            Serial.print(norm_axis1, 6);
+            Serial.print(F(" | Error: "));
+            Serial.println(error_distance1, 6);
+            Serial.println(F("STOPPING ALL MOTORS FOR SAFETY..."));
+            
+            displayError("AXIS1 STUCK!");
+            
+            moteus1.SetStop();
+            moteus2.SetStop();
+            commandRunning = false;
+            interruptCommand = false;
+            setKeyColor(KEY_STOP, COLOR_DIM_RED);
+            return;
+          }
+          
+          // Check Axis2 stall
+          if (stuck2 && error_distance2 > BRAKE_ZONE && !xbee_active) {
+            Serial.println(F(""));
+            Serial.println(F("!!! JOINT STALL DETECTED - AXIS 2 !!!"));
+            Serial.print(F("Target: "));
+            Serial.print(target_axis2, 6);
+            Serial.print(F(" | Current: "));
+            Serial.print(norm_axis2, 6);
+            Serial.print(F(" | Error: "));
+            Serial.println(error_distance2, 6);
+            Serial.println(F("STOPPING ALL MOTORS FOR SAFETY..."));
+            
+            displayError("AXIS2 STUCK!");
+            
+            moteus1.SetStop();
+            moteus2.SetStop();
+            commandRunning = false;
+            interruptCommand = false;
+            setKeyColor(KEY_STOP, COLOR_DIM_RED);
+            return;
+          }
+        }
+        
+        // Calculate errors in JOINT SPACE using normalized positions
+        double error_axis1 = target_axis1 - norm_axis1;
+        double error_axis2 = target_axis2 - norm_axis2;
+        
+        // Handle wrap-around
+        if (error_axis1 > 0.5) error_axis1 -= 1.0;
+        else if (error_axis1 < -0.5) error_axis1 += 1.0;
+        if (error_axis2 > 0.5) error_axis2 -= 1.0;
+        else if (error_axis2 < -0.5) error_axis2 += 1.0;
+        
+        double abs_error_axis1 = abs(error_axis1);
+        double abs_error_axis2 = abs(error_axis2);
+        
+        // Check for overshoot
+        bool overshot1 = (prev_error_axis1 * error_axis1 < 0) && (abs_error_axis1 > 0.4);
+        bool overshot2 = (prev_error_axis2 * error_axis2 < 0) && (abs_error_axis2 > 0.4);
+        prev_error_axis1 = error_axis1;
+        prev_error_axis2 = error_axis2;
+        
+        // Control logic for Axis1
+        double vel_axis1;
+        if (abs_error_axis1 < TOLERANCE) {
+          axis1_stop_count++;
+          if (axis1_stop_count > 2) {
+            axis1_done = true;
+          }
+          vel_axis1 = 0.0;
+        } else if (overshot1 || abs_error_axis1 < BRAKE_ZONE) {
+          axis1_stop_count = 0;
+          axis1_done = false;
+          vel_axis1 = 2.0 * ((error_axis1 > 0) ? 1.0 : -1.0);
+        } else {
+          axis1_stop_count = 0;
+          axis1_done = false;
+          double vel_magnitude;
+          if (abs_error_axis1 > SLOW_ZONE) {
+            vel_magnitude = MAX_VELOCITY;
+          } else {
+            vel_magnitude = max(3.0, MAX_VELOCITY * (abs_error_axis1 / SLOW_ZONE));
+          }
+          vel_axis1 = (error_axis1 > 0) ? vel_magnitude : -vel_magnitude;
+        }
+        
+        // Control logic for Axis2
+        double vel_axis2;
+        if (abs_error_axis2 < TOLERANCE) {
+          axis2_stop_count++;
+          if (axis2_stop_count > 2) {
+            axis2_done = true;
+          }
+          vel_axis2 = 0.0;
+        } else if (overshot2 || abs_error_axis2 < BRAKE_ZONE) {
+          axis2_stop_count = 0;
+          axis2_done = false;
+          vel_axis2 = 2.0 * ((error_axis2 > 0) ? 1.0 : -1.0);
+        } else {
+          axis2_stop_count = 0;
+          axis2_done = false;
+          double vel_magnitude;
+          if (abs_error_axis2 > SLOW_ZONE) {
+            vel_magnitude = MAX_VELOCITY;
+          } else {
+            vel_magnitude = max(3.0, MAX_VELOCITY * (abs_error_axis2 / SLOW_ZONE));
+          }
+          vel_axis2 = (error_axis2 > 0) ? vel_magnitude : -vel_magnitude;
+        }
+        
+        // Convert JOINT velocities to MOTOR velocities using differential kinematics
+        MotorPosition motor_vels = jointVelocitiesToMotorVelocities(vel_axis1, vel_axis2);
+        
+        // Debug: print velocities every 50 loops
+        if (loop_count % 50 == 0) {
+          Serial.print(F("Joint vel: A1="));
+          Serial.print(vel_axis1, 2);
+          Serial.print(F(" A2="));
+          Serial.print(vel_axis2, 2);
+          Serial.print(F(" | Motor vel: M1="));
+          Serial.print(motor_vels.motor1, 2);
+          Serial.print(F(" M2="));
+          Serial.println(motor_vels.motor2, 2);
+        }
+        
+        // Apply motor direction multipliers and set motor commands
+        position_cmd1.position = NaN;
+        position_cmd1.velocity = motor_vels.motor1 * MOTOR1_DIRECTION;
+        
+        position_cmd2.position = NaN;
+        position_cmd2.velocity = motor_vels.motor2 * MOTOR2_DIRECTION;
+      }
+      
+      // Send velocity commands
+      moteus1.SetPosition(position_cmd1, &position_fmt, &query_fmt);
+      moteus2.SetPosition(position_cmd2, &position_fmt, &query_fmt);
+      
+      // Update reading index for stall detection (circular buffer)
+      reading_index = (reading_index + 1) % STALL_BUFFER_SIZE;
+      
+      loop_count++;
+      
+      // Print status every 20 loops (200ms)
+      if (DEBUG_SERIAL && loop_count % 20 == 0) {
+        JointPosition display_joints = getCurrentJointPosition();
+        double display_error1 = target_axis1 - display_joints.axis1;
+        double display_error2 = target_axis2 - display_joints.axis2;
+        if (display_error1 > 0.5) display_error1 -= 1.0;
+        else if (display_error1 < -0.5) display_error1 += 1.0;
+        if (display_error2 > 0.5) display_error2 -= 1.0;
+        else if (display_error2 < -0.5) display_error2 += 1.0;
+        
+        Serial.print(F("Axis1: pos="));
+        Serial.print(display_joints.axis1, 4);
+        Serial.print(F(" err="));
+        Serial.print(display_error1, 4);
+        Serial.print(F(" done="));
+        Serial.print(axis1_done);
+        
+        Serial.print(F(" | Axis2: pos="));
+        Serial.print(display_joints.axis2, 4);
+        Serial.print(F(" err="));
+        Serial.print(display_error2, 4);
+        Serial.print(F(" done="));
+        Serial.println(axis2_done);
+      }
+      
+      // Exit when both axes done
+      if (axis1_done && axis2_done) {
+        if (DEBUG_SERIAL) Serial.println(F("Both joints reached target!"));
+        displayDebug("Target reached!");
+        
+        Serial.println(F("Entering position hold loop (indefinite)..."));
+        
+        // Hold position indefinitely by continuously sending velocity=0 commands
+        while (true) {
+          position_cmd1.position = NaN;
+          position_cmd1.velocity = 0.0;
+          position_cmd2.position = NaN;
+          position_cmd2.velocity = 0.0;
+          
+          moteus1.SetPosition(position_cmd1, &position_fmt);
+          moteus2.SetPosition(position_cmd2, &position_fmt);
+          
+          delay(10);  // Send commands at 100Hz
+          
+          // Check for new serial command to exit hold
+          if (Serial.available()) {
+            Serial.println(F("New command received, exiting hold"));
+            commandRunning = false;
+            break;
+          }
+          
+          // Check NeoKey for STOP button
+          static unsigned long lastKeyCheck = 0;
+          unsigned long currentTime = millis();
+          if (currentTime - lastKeyCheck >= 50) {
+            uint8_t buttons = neokey.read();
+            if (buttons & (1 << KEY_STOP)) {
+              Serial.println(F("STOP button pressed, exiting hold"));
+              commandRunning = false;
+              break;
+            }
+            lastKeyCheck = currentTime;
+          }
+        }
+        
+        break;
+      }
+    }
+    
+    // Check timeout
+    if (current_time - start_time > TIMEOUT_MS) {
+      if (DEBUG_SERIAL) Serial.println(F("Timeout!"));
+      displayDebug("Timeout!");
+      commandRunning = false;
+      
+      // Get current normalized position and hold it
+      JointPosition current_hold = getCurrentJointPosition();
+      double hold_axis1 = fmod(current_hold.axis1 + 0.5, 1.0) - 0.5;
+      if (hold_axis1 < -0.5) hold_axis1 += 1.0;
+      else if (hold_axis1 > 0.5) hold_axis1 -= 1.0;
+      
+      double hold_axis2 = fmod(current_hold.axis2 + 0.5, 1.0) - 0.5;
+      if (hold_axis2 < -0.5) hold_axis2 += 1.0;
+      else if (hold_axis2 > 0.5) hold_axis2 -= 1.0;
+      
+      // Hold position with velocity = 0
+      position_cmd1.position = NaN;
+      position_cmd1.velocity = 0.0;
+      position_cmd2.position = NaN;
+      position_cmd2.velocity = 0.0;
+      
+      moteus1.SetPosition(position_cmd1, &position_fmt);
+      moteus2.SetPosition(position_cmd2, &position_fmt);
+      
+      Serial.println(F("Timeout - Holding with velocity=0"));
+      break;
+    }
+  }
+}

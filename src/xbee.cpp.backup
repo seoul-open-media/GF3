@@ -1,0 +1,461 @@
+#include "xbee.h"
+#include "motor_control.h"
+#include "display.h"
+#include "config.h"
+#include <Moteus.h>
+
+// External declarations from main.cpp
+extern Moteus* motors[14];
+extern Moteus::PositionMode::Command position_cmd[14];
+extern Moteus::PositionMode::Format position_fmt;
+extern volatile bool interruptCommand;
+extern volatile bool commandRunning;
+extern String pendingCommand;
+
+// XBee control state
+bool xbeeControlActive = false;
+
+// Target positions for all 14 motors (in revolutions)
+float motorTargets[14] = {0};
+float motorVelocities[14] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+bool motorSettled[14] = {false};
+
+// Cache motor values for display
+float cachedM1Pos = 0.0;
+float cachedM2Pos = 0.0;
+float cachedM1Temp = 0.0;
+float cachedM2Temp = 0.0;
+
+// Legacy compatibility
+float xbeeTargetM1 = 0.0;
+float xbeeTargetM2 = 0.0;
+bool m1_settled = false;
+bool m2_settled = false;
+float xbeeMaxVelM1 = 1.0;
+float xbeeMaxVelM2 = 1.0;
+
+void initXBee() {
+  // Initialize Serial4 for XBee communication
+  Serial4.begin(XBEE_BAUD);
+  
+  Serial.println(F("XBee initialized on Serial4"));
+  Serial.print(F("Robot ID: "));
+  Serial.println(ROBOT_ID);
+  Serial.print(F("Baud rate: "));
+  Serial.println(XBEE_BAUD);
+  
+  char buf[32];
+  snprintf(buf, sizeof(buf), "Robot #%d", ROBOT_ID);
+  displayDebug(buf);
+}
+
+void updateXBee() {
+  // Look for header bytes 0xFE 0xFE
+  static bool foundFirstHeader = false;
+  
+  while (Serial4.available() > 0) {
+    uint8_t byte = Serial4.peek();
+    
+    // Looking for first 0xFE
+    if (!foundFirstHeader) {
+      if (byte == 0xFE) {
+        foundFirstHeader = true;
+        Serial4.read(); // Consume first header
+        return; // Wait for more data
+      } else {
+        Serial4.read(); // Discard non-header byte
+        continue;
+      }
+    }
+    
+    // Looking for second 0xFE and full packet (24 bytes: 2 header + 22 data)
+    if (foundFirstHeader && Serial4.available() >= 23) {
+      if (byte != 0xFE) {
+        // Second byte is not 0xFE, reset and discard
+        foundFirstHeader = false;
+        Serial4.read();
+        continue;
+      }
+      
+      // Good header found, read complete packet
+      Serial4.read(); // Consume second header
+      
+      uint8_t data[22];
+      for (int i = 0; i < 22; i++) {
+        data[i] = Serial4.read();
+      }
+      foundFirstHeader = false; // Reset for next packet
+      
+      // Parse packet - all positions are in external encoder space
+      // Motor 1 (Left Shoulder Z): 5° ~ 175° → 0.0139 ~ 0.4861 rev
+      float m1_deg = 5.0 + (data[0] / 255.0) * 170.0;
+      motorTargets[0] = m1_deg / 360.0;
+      motorVelocities[0] = 0.1 + (data[1] / 255.0) * 2.9; // 0.1 ~ 3.0 rev/s
+      
+      // Left Shoulder Differential (Motors 2,3): X,Y -60° ~ +60°
+      float ls_x_deg = (data[2] / 255.0) * 120.0 - 60.0;
+      float ls_y_deg = (data[3] / 255.0) * 120.0 - 60.0;
+      float ls_vel = 0.1 + (data[4] / 255.0) * 1.4; // 0.1 ~ 1.5 rev/s
+      motorTargets[1] = ls_x_deg / 360.0; // Axis X (from encoder on M2)
+      motorTargets[2] = ls_y_deg / 360.0; // Axis Y (from encoder on M3)
+      motorVelocities[1] = ls_vel;
+      motorVelocities[2] = ls_vel;
+      
+      // Left Elbow Differential (Motors 4,5): X,Y -60° ~ +60°
+      float le_x_deg = (data[5] / 255.0) * 120.0 - 60.0;
+      float le_y_deg = (data[6] / 255.0) * 120.0 - 60.0;
+      float le_vel = 0.1 + (data[7] / 255.0) * 1.4;
+      motorTargets[3] = le_x_deg / 360.0;
+      motorTargets[4] = le_y_deg / 360.0;
+      motorVelocities[3] = le_vel;
+      motorVelocities[4] = le_vel;
+      
+      // Motor 6 (Left Wrist X): -90° ~ +90°
+      float m6_deg = (data[8] / 255.0) * 180.0 - 90.0;
+      motorTargets[5] = m6_deg / 360.0;
+      motorVelocities[5] = 0.1 + (data[9] / 255.0) * 2.9;
+      
+      // Motor 7 (Right Shoulder Z): 5° ~ 175°
+      float m7_deg = 5.0 + (data[10] / 255.0) * 170.0;
+      motorTargets[6] = m7_deg / 360.0;
+      motorVelocities[6] = 0.1 + (data[11] / 255.0) * 2.9;
+      
+      // Right Shoulder Differential (Motors 8,9): X,Y -60° ~ +60°
+      float rs_x_deg = (data[12] / 255.0) * 120.0 - 60.0;
+      float rs_y_deg = (data[13] / 255.0) * 120.0 - 60.0;
+      float rs_vel = 0.1 + (data[14] / 255.0) * 1.4;
+      motorTargets[7] = rs_x_deg / 360.0;
+      motorTargets[8] = rs_y_deg / 360.0;
+      motorVelocities[7] = rs_vel;
+      motorVelocities[8] = rs_vel;
+      
+      // Right Elbow Differential (Motors 10,11): X,Y -60° ~ +60°
+      float re_x_deg = (data[15] / 255.0) * 120.0 - 60.0;
+      float re_y_deg = (data[16] / 255.0) * 120.0 - 60.0;
+      float re_vel = 0.1 + (data[17] / 255.0) * 1.4;
+      motorTargets[9] = re_x_deg / 360.0;
+      motorTargets[10] = re_y_deg / 360.0;
+      motorVelocities[9] = re_vel;
+      motorVelocities[10] = re_vel;
+      
+      // Motor 12 (Right Wrist X): -90° ~ +90°
+      float m12_deg = (data[18] / 255.0) * 180.0 - 90.0;
+      motorTargets[11] = m12_deg / 360.0;
+      motorVelocities[11] = 0.1 + (data[19] / 255.0) * 2.9;
+      
+      // Neck Differential (Motors 13,14): X,Y -90° ~ +90°
+      float neck_x_deg = (data[20] / 255.0) * 180.0 - 90.0;
+      float neck_y_deg = (data[21] / 255.0) * 180.0 - 90.0;
+      motorTargets[12] = neck_x_deg / 360.0;
+      motorTargets[13] = neck_y_deg / 360.0;
+      motorVelocities[12] = 1.0; // Default velocity for neck
+      motorVelocities[13] = 1.0;
+      
+      // Update legacy variables for neck (backward compatibility)
+      xbeeTargetM1 = motorTargets[12];
+      xbeeTargetM2 = motorTargets[13];
+      xbeeMaxVelM1 = motorVelocities[12];
+      xbeeMaxVelM2 = motorVelocities[13];
+      
+      // Reset settled flags
+      for (int i = 0; i < 14; i++) {
+        motorSettled[i] = false;
+      }
+      m1_settled = false;
+      m2_settled = false;
+      
+      xbeeControlActive = true;
+      
+      // Debug output (every 10th packet)
+      static uint8_t debug_counter = 0;
+      if (debug_counter++ % 10 == 0) {
+        Serial.println(F("[XBee] 14-motor packet received:"));
+        Serial.print(F("  L.Shoulder: Z=")); Serial.print(m1_deg, 1);
+        Serial.print(F("° X=")); Serial.print(ls_x_deg, 1);
+        Serial.print(F("° Y=")); Serial.print(ls_y_deg, 1); Serial.println(F("°"));
+        Serial.print(F("  L.Elbow: X=")); Serial.print(le_x_deg, 1);
+        Serial.print(F("° Y=")); Serial.print(le_y_deg, 1); Serial.println(F("°"));
+        Serial.print(F("  L.Wrist: X=")); Serial.print(m6_deg, 1); Serial.println(F("°"));
+        Serial.print(F("  R.Shoulder: Z=")); Serial.print(m7_deg, 1);
+        Serial.print(F("° X=")); Serial.print(rs_x_deg, 1);
+        Serial.print(F("° Y=")); Serial.print(rs_y_deg, 1); Serial.println(F("°"));
+        Serial.print(F("  R.Elbow: X=")); Serial.print(re_x_deg, 1);
+        Serial.print(F("° Y=")); Serial.print(re_y_deg, 1); Serial.println(F("°"));
+        Serial.print(F("  R.Wrist: X=")); Serial.print(m12_deg, 1); Serial.println(F("°"));
+        Serial.print(F("  Neck: X=")); Serial.print(neck_x_deg, 1);
+        Serial.print(F("° Y=")); Serial.print(neck_y_deg, 1); Serial.println(F("°"));
+      }
+      
+      return; // Successfully processed packet
+    }
+    
+    // If we get here with foundFirstHeader but not enough data, wait
+    if (foundFirstHeader) {
+      return;
+    }
+  }
+}
+
+
+
+// Continuous XBee control - call from main loop
+void updateXBeeControl() {
+  if (!xbeeControlActive) return;
+  
+  static unsigned long lastUpdate = 0;
+  static unsigned long lastDebug = 0;
+  if (millis() - lastUpdate < 10) return;  // 100Hz update rate
+  lastUpdate = millis();
+  
+  bool shouldDebug = (millis() - lastDebug > 1000);
+  
+  // Query current positions and velocities (Neck motors 13, 14)
+  Moteus::Query::Format query_fmt;
+  query_fmt.mode = Moteus::kInt8;
+  query_fmt.position = Moteus::kFloat;
+  query_fmt.abs_position = Moteus::kFloat;
+  query_fmt.velocity = Moteus::kFloat;
+  query_fmt.motor_temperature = Moteus::kFloat;
+  motors[12]->SetQuery(&query_fmt);  // Motor 13
+  motors[13]->SetQuery(&query_fmt);  // Motor 14
+  
+  // Poll CAN bus for responses
+  unsigned long pollStart = micros();
+  while (micros() - pollStart < 5000) {  // Max 5ms timeout
+    // Process any pending CAN messages
+    if (!isnan(motors[12]->last_result().values.abs_position) && 
+        !isnan(motors[13]->last_result().values.abs_position)) {
+      break;  // Got both responses
+    }
+  }
+  
+  float currentM1 = motors[12]->last_result().values.abs_position;
+  float currentM2 = motors[13]->last_result().values.abs_position;
+  float velM1 = motors[12]->last_result().values.velocity;
+  float velM2 = motors[13]->last_result().values.velocity;
+  
+  // Cache values for display
+  cachedM1Pos = currentM1;
+  cachedM2Pos = currentM2;
+  cachedM1Temp = motors[12]->last_result().values.motor_temperature;
+  cachedM2Temp = motors[13]->last_result().values.motor_temperature;
+  
+  if (shouldDebug) {
+    Serial.print(F("[Query] M13 pos="));
+    Serial.print(currentM1, 3);
+    Serial.print(F(" temp="));
+    Serial.print(motors[12]->last_result().values.motor_temperature, 1);
+    Serial.print(F(" M14 pos="));
+    Serial.print(currentM2, 3);
+    Serial.print(F(" temp="));
+    Serial.println(motors[13]->last_result().values.motor_temperature, 1);
+  }
+  
+  // Calculate errors
+  float error1 = xbeeTargetM1 - currentM1;
+  float error2 = xbeeTargetM2 - currentM2;
+  
+  // Handle wrap-around
+  if (error1 > 0.5) error1 -= 1.0;
+  else if (error1 < -0.5) error1 += 1.0;
+  if (error2 > 0.5) error2 -= 1.0;
+  else if (error2 < -0.5) error2 += 1.0;
+  
+  if (shouldDebug) {
+    Serial.print(F("[Err] M1: err="));
+    Serial.print(error1, 3);
+    Serial.print(F(" M2: err="));
+    Serial.println(error2, 3);
+  }
+  
+  const float TOLERANCE = 0.010;     // Stop within 3.6 degrees
+  const float SLOW_ZONE = 0.15;      // Start slowing much earlier (54 degrees)
+  
+  float abs_error1 = abs(error1);
+  float abs_error2 = abs(error2);
+  
+  // Limit maximum velocity for stability (cap at 1.0 rev/s)
+  float MAX_VELOCITY_M1 = min(1.0f, xbeeMaxVelM1);
+  float MAX_VELOCITY_M2 = min(1.0f, xbeeMaxVelM2);
+  
+  // ===== PROPORTIONAL VELOCITY CONTROL (No Overshoot) =====
+  // Use proportional control: velocity is proportional to error
+  const float Kp = 10.0;  // Proportional gain
+  const float MIN_VEL = 0.05;  // Minimum velocity to overcome friction
+  
+  // Control logic for Motor 1 - proportional velocity
+  float vel1;
+  if (abs_error1 < TOLERANCE) {
+    m1_settled = true;
+    vel1 = 0.0;
+  } else {
+    m1_settled = false;
+    // Proportional velocity: vel = Kp * error (with limits)
+    float vel_prop = Kp * error1;
+    
+    // Clamp to max velocity
+    if (abs(vel_prop) > MAX_VELOCITY_M1) {
+      vel1 = (vel_prop > 0) ? MAX_VELOCITY_M1 : -MAX_VELOCITY_M1;
+    } else if (abs(vel_prop) < MIN_VEL) {
+      // Ensure minimum velocity to move
+      vel1 = (error1 > 0) ? MIN_VEL : -MIN_VEL;
+    } else {
+      vel1 = vel_prop;
+    }
+  }
+  
+  // Control logic for Motor 2 - proportional velocity
+  float vel2;
+  if (abs_error2 < TOLERANCE) {
+    m2_settled = true;
+    vel2 = 0.0;
+  } else {
+    m2_settled = false;
+    float vel_prop = Kp * error2;
+    
+    if (abs(vel_prop) > MAX_VELOCITY_M2) {
+      vel2 = (vel_prop > 0) ? MAX_VELOCITY_M2 : -MAX_VELOCITY_M2;
+    } else if (abs(vel_prop) < MIN_VEL) {
+      vel2 = (error2 > 0) ? MIN_VEL : -MIN_VEL;
+    } else {
+      vel2 = vel_prop;
+    }
+  }
+  
+  if (shouldDebug) {
+    Serial.print(F("[XBee] M1: tgt="));
+    Serial.print(xbeeTargetM1, 3);
+    Serial.print(F(" cur="));
+    Serial.print(currentM1, 3);
+    Serial.print(F(" err="));
+    Serial.print(error1, 3);
+    Serial.print(F(" vel="));
+    Serial.print(vel1, 2);
+    Serial.print(F(" | M2: tgt="));
+    Serial.print(xbeeTargetM2, 3);
+    Serial.print(F(" cur="));
+    Serial.print(currentM2, 3);
+    Serial.print(F(" err="));
+    Serial.print(error2, 3);
+    Serial.print(F(" vel="));
+    Serial.println(vel2, 2);
+    lastDebug = millis();
+  }
+  
+  // Use velocity control with low acceleration to prevent overshoot
+  Moteus::PositionMode::Command cmd1;
+  cmd1.position = NaN;
+  cmd1.velocity = vel1;
+  cmd1.velocity_limit = MAX_VELOCITY_M1;
+  cmd1.accel_limit = 3.0;  // Very low acceleration for smooth deceleration
+  cmd1.maximum_torque = 2.5;  // Lower torque to prevent overshoot
+  
+  Moteus::PositionMode::Command cmd2;
+  cmd2.position = NaN;
+  cmd2.velocity = vel2;
+  cmd2.velocity_limit = MAX_VELOCITY_M2;
+  cmd2.accel_limit = 3.0;
+  cmd2.maximum_torque = 2.5;
+  
+  motors[12]->SetPosition(cmd1, &position_fmt);  // Motor 13
+  motors[13]->SetPosition(cmd2, &position_fmt);  // Motor 14
+}
+
+// Send motor status to Pure Data via XBee
+// Binary format: [0xFE][0xFE][m1_temp][m2_temp][m1_pos][m2_pos][fault][checksum]
+// Total: 8 bytes
+void sendMotorStatusToPD() {
+  static unsigned long lastSendTime = 0;
+  unsigned long currentTime = millis();
+  
+  // Send at 5Hz (every 200ms) to avoid overwhelming the link
+  if (currentTime - lastSendTime < 200) return;
+  lastSendTime = currentTime;
+  
+  // Use cached motor data (updated by updateXBeeControl)
+  float m1_temp = cachedM1Temp;
+  float m2_temp = cachedM2Temp;
+  float m1_pos_rev = cachedM1Pos;
+  float m2_pos_rev = cachedM2Pos;
+  
+  // Convert positions from revolutions to degrees
+  float m1_pos_deg = m1_pos_rev * 360.0;
+  float m2_pos_deg = m2_pos_rev * 360.0;
+  
+  // Wrap to -180 to +180 range for display
+  while (m1_pos_deg > 180.0) m1_pos_deg -= 360.0;
+  while (m1_pos_deg < -180.0) m1_pos_deg += 360.0;
+  while (m2_pos_deg > 180.0) m2_pos_deg -= 360.0;
+  while (m2_pos_deg < -180.0) m2_pos_deg += 360.0;
+  
+  // Convert to bytes
+  // Temperature: 0-127°C (0-127 range)
+  uint8_t m1_temp_byte = constrain((int)m1_temp, 0, 127);
+  uint8_t m2_temp_byte = constrain((int)m2_temp, 0, 127);
+  
+  // Position: -180° to +180° mapped to 0-255
+  // 0 = -180°, 127 = 0°, 255 = +180°
+  uint8_t m1_pos_byte = (uint8_t)((m1_pos_deg + 180.0) * 255.0 / 360.0);
+  uint8_t m2_pos_byte = (uint8_t)((m2_pos_deg + 180.0) * 255.0 / 360.0);
+  
+  // Check for faults or warnings (individual motor status)
+  uint8_t fault_code = 0;
+  if (m1_temp > 60.0) {
+    fault_code |= 0x01;  // M1 Temperature warning (>60°C)
+  }
+  if (m2_temp > 60.0) {
+    fault_code |= 0x02;  // M2 Temperature warning (>60°C)
+  }
+  if (m1_temp > 70.0) {
+    fault_code |= 0x04;  // M1 Temperature critical (>70°C)
+  }
+  if (m2_temp > 70.0) {
+    fault_code |= 0x08;  // M2 Temperature critical (>70°C)
+  }
+  if (!xbeeControlActive) {
+    fault_code |= 0x10;  // XBee control not active
+  }
+  
+  // Calculate checksum (XOR of all data bytes)
+  uint8_t checksum = m1_temp_byte ^ m2_temp_byte ^ m1_pos_byte ^ m2_pos_byte ^ fault_code;
+  
+  // Send binary packet: [0xFE][0xFE][m1_temp][m2_temp][m1_pos][m2_pos][fault][checksum]
+  Serial4.write(0xFE);
+  Serial4.write(0xFE);
+  Serial4.write(m1_temp_byte);
+  Serial4.write(m2_temp_byte);
+  Serial4.write(m1_pos_byte);
+  Serial4.write(m2_pos_byte);
+  Serial4.write(fault_code);
+  Serial4.write(checksum);
+  
+  // Debug output - ALWAYS print to diagnose issue
+  static unsigned long lastDebugTime = 0;
+  if (currentTime - lastDebugTime > 2000) {
+    Serial.print(F("[Status] RAW: temp1="));
+    Serial.print(m1_temp, 1);
+    Serial.print(F("°C temp2="));
+    Serial.print(m2_temp, 1);
+    Serial.print(F("°C pos1="));
+    Serial.print(m1_pos_deg, 1);
+    Serial.print(F("° pos2="));
+    Serial.print(m2_pos_deg, 1);
+    Serial.println(F("°"));
+    
+    Serial.print(F("[Status] BYTES: [FE][FE]["));
+    Serial.print(m1_temp_byte);
+    Serial.print(F("]["));
+    Serial.print(m2_temp_byte);
+    Serial.print(F("]["));
+    Serial.print(m1_pos_byte);
+    Serial.print(F("]["));
+    Serial.print(m2_pos_byte);
+    Serial.print(F("]["));
+    Serial.print(fault_code);
+    Serial.print(F("]["));
+    Serial.print(checksum);
+    Serial.println(F("]"));
+    
+    lastDebugTime = currentTime;
+  }
+}

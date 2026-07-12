@@ -1,0 +1,247 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "${userHome}/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"group": {
+				"kind": "build",
+				"isDefault": true
+			},
+			"presentation": {
+				"reveal": "always",
+				"panel": "shared"
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "PlatformIO: Upload",
+			"type": "shell",
+			"command": "${userHome}/.platformio/penv/bin/platformio",
+			"args": [
+				"run",
+				"--target",
+				"upload"
+			],
+			"group": "build",
+			"presentation": {
+				"reveal": "always",
+				"panel": "shared"
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "PlatformIO: Clean",
+			"type": "shell",
+			"command": "${userHome}/.platformio/penv/bin/platformio",
+			"args": [
+				"run",
+				"--target",
+				"clean"
+			],
+			"group": "build",
+			"presentation": {
+				"reveal": "always",
+				"panel": "shared"
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "PlatformIO: Monitor",
+			"type": "shell",
+			"command": "${userHome}/.platformio/penv/bin/platformio",
+			"args": [
+				"device",
+				"monitor"
+			],
+			"isBackground": true,
+			"presentation": {
+				"reveal": "always",
+				"panel": "dedicated"
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "PlatformIO: Upload and Monitor",
+			"dependsOn": [
+				"PlatformIO: Upload",
+				"PlatformIO: Monitor"
+			],
+			"dependsOrder": "sequence",
+			"group": "build",
+			"problemMatcher": []
+		},
+		{
+			"label": "PlatformIO Upload with Debug",
+			"type": "shell",
+			"command": "${userHome}/.platformio/penv/bin/platformio",
+			"args": [
+				"run",
+				"--target",
+				"upload"
+			],
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false,
+			"problemMatcher": [
+				"$platformio"
+			]
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false,
+			"problemMatcher": [
+				"$platformio"
+			]
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false,
+			"problemMatcher": [
+				"$platformio"
+			]
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false,
+			"problemMatcher": [
+				"$platformio"
+			]
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false,
+			"problemMatcher": [
+				"$platformio"
+			]
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"group": "build"
+		},
+		{
+			"label": "PlatformIO: Upload",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run",
+				"--target",
+				"upload"
+			],
+			"group": "build"
+		},
+		{
+			"label": "PlatformIO: Build",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run"
+			],
+			"group": "build"
+		},
+		{
+			"label": "PlatformIO: Upload",
+			"type": "shell",
+			"command": "/home/somlaptop/.platformio/penv/bin/platformio",
+			"args": [
+				"run",
+				"--target",
+				"upload",
+				"--upload-port",
+				"/dev/ttyACM0"
+			],
+			"group": "build"
+		}
+	]
+}
