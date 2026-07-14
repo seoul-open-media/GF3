@@ -56,7 +56,8 @@ SingleMotorConfig m6_config = {
 };
 
 // M2/M3 (Left Shoulder) - Differential Joint Configuration
-DifferentialJointConfig shoulder_config = {
+// moteus가 외부인코더(출력축)를 primary로 사용 → velocity는 출력축 rev/s 그대로 전송
+DifferentialJointConfig shoulder_config = {  // motor_sign은 실측 후 조정
     .motor1_id = 1,           // M2
     .motor2_id = 2,           // M3
     .encoder_zero = 0.5f,
@@ -73,6 +74,9 @@ DifferentialJointConfig shoulder_config = {
     .kd_scale = 0.25f,
     .accel_limit = 32.0f,
     .velocity_limit_scale = 4.8f,
+    .motor_uses_external_encoder_primary = true,
+    .motor1_sign = 1.0f,   // M2: 실측 후 조정
+    .motor2_sign = 1.0f,   // M3: 실측 후 조정
     .cache_axis1_current = &cachedM2M3_AxisX,
     .cache_axis2_current = &cachedM2M3_AxisY,
     .cache_axis1_target = &cachedM2M3_AxisX_Target,
@@ -80,23 +84,28 @@ DifferentialJointConfig shoulder_config = {
 };
 
 // M4/M5 (Left Elbow) - Differential Joint Configuration
+// 외부인코더 기준 속도제어: axis velocity를 그대로 전송 (모터축 스케일링 안 함)
 DifferentialJointConfig elbow_config = {
-    .motor1_id = 3,           // M4
-    .motor2_id = 4,           // M5
+    .motor1_id = 3,           // M4 (차축)
+    .motor2_id = 4,           // M5 (합축)
     .encoder_zero = 0.5f,
-    .gear_ratio = 0.0176f,
+    .gear_ratio = 0.0176f,    // 1:56.8 감속
     .max_velocity = 2.0f,
     .axis1_limit_min = -0.2083f,  // -75° (Axis1: -60~+60 from XBee)
     .axis1_limit_max = +0.2083f,  // +75°
     .axis2_limit_min = 0.0f,      // 0° (Axis2: 0~+100 from XBee)
     .axis2_limit_max = +0.2778f,  // +100°
-    .kp_velocity = 3.0f,
-    .min_velocity = 0.01f,
-    .max_torque = 20.0f,
+    // High-speed response profile for M45.
+    .kp_velocity = 300.0f,
+    .min_velocity = 0.08f,
+    .max_torque = 5.0f,
     .kp_scale = 0.25f,
     .kd_scale = 0.25f,
-    .accel_limit = 5.0f,
-    .velocity_limit_scale = 2.8f,
+    .accel_limit = 600.0f,
+    .velocity_limit_scale = 2.0f,
+    .motor_uses_external_encoder_primary = true,   // 외부인코더 기준 velocity 그대로 전송
+    .motor1_sign = 1.0f,   // Coupled kinematics 기준 실측 부호 보정
+    .motor2_sign = 1.0f,   // Coupled kinematics 기준 실측 부호 보정
     .cache_axis1_current = &cachedM4M5_Axis1,
     .cache_axis2_current = &cachedM4M5_Axis2,
     .cache_axis1_target = &cachedM4M5_Axis1_Target,
@@ -149,21 +158,30 @@ bool controlDifferentialJoint(
     
     float m1_pos_raw = m1_vals.abs_position;
     float m2_pos_raw = m2_vals.abs_position;
-    
-    // Safety: Skip control if encoders invalid (prevent NaN propagation)
-    if (!isfinite(m1_pos_raw) || !isfinite(m2_pos_raw)) {
+
+    // If last_result() abs_position is nan (overwritten by position cmd response),
+    // fall back to cached values updated by queryMotorsForDisplay()
+    float m1_pos, m2_pos;
+    if (isfinite(m1_pos_raw)) {
+        m1_pos = m1_pos_raw - config.encoder_zero;
+    } else if (config.cache_axis1_current && isfinite(*config.cache_axis1_current)) {
+        m1_pos = *config.cache_axis1_current;
+    } else {
+        return false;
+    }
+    if (isfinite(m2_pos_raw)) {
+        m2_pos = m2_pos_raw - config.encoder_zero;
+    } else if (config.cache_axis2_current && isfinite(*config.cache_axis2_current)) {
+        m2_pos = *config.cache_axis2_current;
+    } else {
         return false;
     }
     
-    // Apply zero offset to get signed domain [-0.5, +0.5)
-    float m1_pos = m1_pos_raw - config.encoder_zero;
-    float m2_pos = m2_pos_raw - config.encoder_zero;
-    
-    // Forward kinematics: Direct encoder mapping (m1_id=1 is M2, m2_id=2 is M3)
-    // axis1_current = M2의 인코더
-    // axis2_current = M3의 인코더
-    float axis1_current = m1_pos;  // M2의 인코더
-    float axis2_current = m2_pos;  // M3의 인코더
+    float axis1_current;
+    float axis2_current;
+    // Forward kinematics: direct mapping for both shoulder and M45 elbow.
+    axis1_current = m1_pos;
+    axis2_current = m2_pos;
     
     // Targets from XBee parsing (in revolutions)
     float axis1_target = motorTargets[m1_id];
@@ -172,6 +190,8 @@ bool controlDifferentialJoint(
     // Clamp joint targets to configured limits
     axis1_target = constrain(axis1_target, config.axis1_limit_min, config.axis1_limit_max);
     axis2_target = constrain(axis2_target, config.axis2_limit_min, config.axis2_limit_max);
+
+    // No differential workspace projection in direct-axis mode.
     
     // Cache current/target for display
     if (config.cache_axis1_current) *config.cache_axis1_current = axis1_current;
@@ -188,9 +208,16 @@ bool controlDifferentialJoint(
     // Adaptive deadband
     float err_deg = sqrt(axis1_error*axis1_error + axis2_error*axis2_error) * 360.0;
     float deadband;
-    if (err_deg > 30.0) deadband = 0.020;        // 7.2°
-    else if (err_deg > 10.0) deadband = 0.015;   // 5.4°
-    else deadband = 0.008;                       // 2.9°
+    if (m1_id == 3 && m2_id == 4) {
+        // Elbow: tighter deadband to avoid early hold and improve response.
+        if (err_deg > 30.0f) deadband = 0.008f;      // 2.9°
+        else if (err_deg > 10.0f) deadband = 0.005f; // 1.8°
+        else deadband = 0.002f;                      // 0.7°
+    } else {
+        if (err_deg > 30.0f) deadband = 0.020f;      // 7.2°
+        else if (err_deg > 10.0f) deadband = 0.015f; // 5.4°
+        else deadband = 0.008f;                      // 2.9°
+    }
     
     bool settled1 = fabs(axis1_error) < deadband;
     bool settled2 = fabs(axis2_error) < deadband;
@@ -208,6 +235,19 @@ bool controlDifferentialJoint(
     m2_target_relative = constrain(m2_target_relative, config.axis2_limit_min, config.axis2_limit_max);
     
     if (both_settled) {
+        // M4/M5 hold 모드 진입 로그
+        if (m1_id == 3 && m2_id == 4) {
+            static bool was_settled = false;
+            if (!was_settled) {
+                char buf[120];
+                snprintf(buf, sizeof(buf),
+                    "[M45-HOLD] SETTLED → hold mode. cur=%.1f/%.1f° tar=%.1f/%.1f°\n",
+                    axis1_current*360.0f, axis2_current*360.0f,
+                    axis1_target*360.0f, axis2_target*360.0f);
+                Serial.write(buf);
+                was_settled = true;
+            }
+        }
         if (log_this_cycle) {
             Serial.print(F("  [DIFF] M"));
             Serial.print(m1_id + 1);
@@ -240,23 +280,40 @@ bool controlDifferentialJoint(
         hold_cmd.position = m2_motor_pos;
         motors[m2_id]->SetPosition(hold_cmd, &position_fmt);
     } else {
+        // M4/M5 settle 상태 추적 리셋
+        if (m1_id == 3 && m2_id == 4) {
+            static bool was_settled = false;
+            if (was_settled) {
+                Serial.println(F("[M45-MOVE] Exiting hold mode → velocity control"));
+                was_settled = false;
+            }
+        }
         // Axis-based velocity control with INDEPENDENT limits per axis
         float axis1_err_deg = fabs(axis1_error) * 360.0;
         float axis2_err_deg = fabs(axis2_error) * 360.0;
         
         // Adaptive velocity limit per axis
         float adaptive_vel1, adaptive_vel2;
-        if (axis1_err_deg > 30.0) adaptive_vel1 = joint_velocity * 1.25;
-        else if (axis1_err_deg > 10.0) adaptive_vel1 = joint_velocity * 0.90;
-        else adaptive_vel1 = joint_velocity * 0.65;
-        
-        if (axis2_err_deg > 30.0) adaptive_vel2 = joint_velocity * 1.25;
-        else if (axis2_err_deg > 10.0) adaptive_vel2 = joint_velocity * 0.90;
-        else adaptive_vel2 = joint_velocity * 0.65;
+        if (m1_id == 3 && m2_id == 4) {
+            // Follow XBee speed input directly to avoid immediate high-speed saturation.
+            adaptive_vel1 = joint_velocity;
+            adaptive_vel2 = joint_velocity;
+        } else {
+            if (axis1_err_deg > 30.0f) adaptive_vel1 = joint_velocity * 1.25f;
+            else if (axis1_err_deg > 10.0f) adaptive_vel1 = joint_velocity * 0.90f;
+            else adaptive_vel1 = joint_velocity * 0.65f;
+
+            if (axis2_err_deg > 30.0f) adaptive_vel2 = joint_velocity * 1.25f;
+            else if (axis2_err_deg > 10.0f) adaptive_vel2 = joint_velocity * 0.90f;
+            else adaptive_vel2 = joint_velocity * 0.65f;
+        }
         
         // Velocity control in AXIS space
         float axis1_velocity = axis1_error * config.kp_velocity;
         float axis2_velocity = axis2_error * config.kp_velocity;
+
+        // Test mode: no cross-axis guard/priority logic for M45.
+
         axis1_velocity = constrain(axis1_velocity, -adaptive_vel1, adaptive_vel1);
         axis2_velocity = constrain(axis2_velocity, -adaptive_vel2, adaptive_vel2);
         
@@ -268,13 +325,16 @@ bool controlDifferentialJoint(
             axis2_velocity = (axis2_error > 0) ? config.min_velocity : -config.min_velocity;
         }
         
-        // Inverse kinematics: Direct mapping (M2 → Axis1, M3 → Axis2)
-        float m1_velocity = axis1_velocity;  // M2 직접 제어 Axis1
-        float m2_velocity = axis2_velocity;  // M3 직접 제어 Axis2
+        float m1_velocity;
+        float m2_velocity;
+        // Inverse kinematics: direct mapping for both shoulder and M45 elbow.
+        m1_velocity = axis1_velocity;
+        m2_velocity = axis2_velocity;
         
         // Per-motor velocity limits (use corresponding axis limits)
         float m1_limit = adaptive_vel1;  // M2 uses Axis1 limit
         float m2_limit = adaptive_vel2;  // M3 uses Axis2 limit
+        // Direct-axis mode: keep independent per-axis limits.
         
         // DEBUG: M2/M3 velocity calculation (every 8 cycles = ~300ms)
         static uint16_t m2m3_debug_counter = 0;
@@ -291,14 +351,54 @@ bool controlDifferentialJoint(
                 Serial.write(debug_buf);
             }
         }
+        // DEBUG: M4/M5 (elbow) 상세 (every 4 cycles = ~160ms)
+        static uint16_t m4m5_debug_counter = 0;
+        if (m1_id == 3 && m2_id == 4) {  // M4(차축)/M5(합축) elbow
+            m4m5_debug_counter++;
+            if (m4m5_debug_counter >= 4) {
+                m4m5_debug_counter = 0;
+                float dbg_vscale = config.motor_uses_external_encoder_primary ? 1.0f : (1.0f / config.gear_ratio);
+                // Show the exact velocity sign/magnitude that is sent to each motor.
+                float m4_vel_cmd = m1_velocity * dbg_vscale * config.motor1_sign;
+                float m5_vel_cmd = m2_velocity * dbg_vscale * config.motor2_sign;
+                float m4_vlim = m1_limit * config.velocity_limit_scale * dbg_vscale;
+                float m5_vlim = m2_limit * config.velocity_limit_scale * dbg_vscale;
+                // 모터 실제 응답값
+                auto m4r = motors[3]->last_result().values;
+                auto m5r = motors[4]->last_result().values;
+                char debug_buf[240];
+                snprintf(debug_buf, sizeof(debug_buf),
+                    "[M45] tar=%.1f/%.1f° cur=%.1f/%.1f° err=%.1f/%.1f° | "
+                    "pos_src=%s/%s | vel_axis=%.2f/%.2f | vel_mix=%.2f/%.2f | vel_tx=%.2f/%.2f | vlim=%.1f/%.1f | "
+                    "alim=%.1f | mtq=%.1f | mode=%d/%d fault=%d/%d\n",
+                    motorTargets[3]*360.0f, motorTargets[4]*360.0f,
+                    axis1_current*360.0f, axis2_current*360.0f,
+                    axis1_error*360.0f, axis2_error*360.0f,
+                    isfinite(m1_pos_raw)?"raw":"cache",
+                    isfinite(m2_pos_raw)?"raw":"cache",
+                    axis1_velocity, axis2_velocity,
+                    m1_velocity, m2_velocity,
+                    m4_vel_cmd, m5_vel_cmd,
+                    m4_vlim, m5_vlim,
+                    config.accel_limit * dbg_vscale,
+                    config.max_torque,
+                    (int)m4r.mode, (int)m5r.mode,
+                    (int)m4r.fault, (int)m5r.fault);
+                Serial.write(debug_buf);
+            }
+        }
         
         // Motor commands
+        // gear ratio 변환: motor_uses_external_encoder_primary = false 이면
+        // 출력축 속도를 모터축 속도로 변환 (velocity *= 1/gear_ratio)
+        float vel_scale = config.motor_uses_external_encoder_primary ? 1.0f : (1.0f / config.gear_ratio);
+
         Moteus::PositionMode::Command cmd1;
         cmd1.position = NaN;
         cmd1.stop_position = NaN;
-        cmd1.velocity = m1_velocity;
-        cmd1.velocity_limit = m1_limit * config.velocity_limit_scale;
-        cmd1.accel_limit = config.accel_limit;
+        cmd1.velocity = m1_velocity * vel_scale * config.motor1_sign;
+        cmd1.velocity_limit = m1_limit * config.velocity_limit_scale * vel_scale;
+        cmd1.accel_limit = config.accel_limit * vel_scale;
         cmd1.maximum_torque = config.max_torque;
         cmd1.kp_scale = config.kp_scale;
         cmd1.kd_scale = config.kd_scale;
@@ -309,9 +409,9 @@ bool controlDifferentialJoint(
         Moteus::PositionMode::Command cmd2;
         cmd2.position = NaN;
         cmd2.stop_position = NaN;
-        cmd2.velocity = m2_velocity;
-        cmd2.velocity_limit = m2_limit * config.velocity_limit_scale;
-        cmd2.accel_limit = config.accel_limit;
+        cmd2.velocity = m2_velocity * vel_scale * config.motor2_sign;
+        cmd2.velocity_limit = m2_limit * config.velocity_limit_scale * vel_scale;
+        cmd2.accel_limit = config.accel_limit * vel_scale;
         cmd2.maximum_torque = config.max_torque;
         cmd2.kp_scale = config.kp_scale;
         cmd2.kd_scale = config.kd_scale;
@@ -538,18 +638,26 @@ bool checkAndClearMotorFault(int motor_id, ACAN2517FD& can_bus) {
     static unsigned long fault_clear_time[14] = {0};
     static bool fault_clearing[14] = {false};
     
+    // Helper: read current fault code from latest status
+    auto read_fault = [&]() -> int {
+        return static_cast<int>(motors[motor_id]->last_result().values.fault);
+    };
+
     // Check if currently in fault clearing wait period
     if (fault_clearing[motor_id]) {
-        if (millis() - fault_clear_time[motor_id] >= 50) {
-            // Wait period complete, ready to proceed
-            fault_clearing[motor_id] = false;
-            return true;
-        } else {
+        if (millis() - fault_clear_time[motor_id] < 50) {
             // Still waiting, skip this motor for now
             return false;
         }
+
+        // Wait period complete: verify fault really cleared before allowing control.
+        fault_clearing[motor_id] = false;
+        int post_wait_fault = read_fault();
+        if (post_wait_fault == 0) {
+            return true;
+        }
     }
-    
+
     // Check for faults
     auto motor_values = motors[motor_id]->last_result().values;
     int fault_code = static_cast<int>(motor_values.fault);

@@ -271,9 +271,9 @@ void updateDisplay() {
     display.print(F(" --"));
   }
   
-  // Elbow A1 (Line 4)
+  // Elbow A1 (Line 4) - M4 외부인코더 (차축)
   display.setCursor(0, 39);
-  display.print(F("E A1:"));
+  display.print(F("A1:"));
   if (el_a1_valid) {
     if (el_a1_deg >= 0) display.print(F(" "));
     display.print(el_a1_deg, 0);
@@ -289,9 +289,9 @@ void updateDisplay() {
     display.print(F(" --"));
   }
   
-  // Elbow A2 (Line 5)
+  // Elbow A2 (Line 5) - M5 외부인코더 (합축)
   display.setCursor(0, 48);
-  display.print(F("E A2:"));
+  display.print(F("A2:"));
   if (el_a2_valid) {
     if (el_a2_deg >= 0) display.print(F(" "));
     display.print(el_a2_deg, 0);
@@ -443,88 +443,73 @@ void queryMotorsForDisplay() {
   }
   
   // Query M4, M5 for differential joint display update (Bus 1)
+  // Read last_result() directly - abs_position is always included via options_.query_format.
+  // Do NOT send separate SetQuery here as it interferes with SetPosition control timing.
   static unsigned long lastM4M5Query = 0;
-  if (millis() - lastM4M5Query > 50) {  // Query at 20Hz
+  if (millis() - lastM4M5Query > 100) {  // Update display cache at 10Hz
     if (bus1_ok && motors[3] && motors[4]) {
-      // Query both M4 and M5
-      Moteus::Query::Format query_fmt;
-      query_fmt.mode = Moteus::kInt8;
-      query_fmt.position = Moteus::kFloat;
-      query_fmt.abs_position = Moteus::kFloat;
-      query_fmt.motor_temperature = Moteus::kInt8;
-    
-      motors[3]->SetQuery(&query_fmt);
-      motors[4]->SetQuery(&query_fmt);
-      can_bus1.poll();
-      delay(5);
-    
-      // Prefer external encoder if available, else fallback to motor position
       auto m4_vals = motors[3]->last_result().values;
       auto m5_vals = motors[4]->last_result().values;
 
-      // If no response (NaN), send a safe wake command and re-query once
-      if (!isfinite(m4_vals.abs_position) && !isfinite(m4_vals.position)) {
-        Moteus::PositionMode::Command wake_cmd;
-        wake_cmd.position = NaN;
-        wake_cmd.velocity = 0.0;
-        wake_cmd.maximum_torque = 0.0;
-        wake_cmd.kp_scale = 0.0;
-        wake_cmd.kd_scale = 0.0;
-        motors[3]->SetPosition(wake_cmd, &position_fmt);
-      }
-      if (!isfinite(m5_vals.abs_position) && !isfinite(m5_vals.position)) {
-        Moteus::PositionMode::Command wake_cmd;
-        wake_cmd.position = NaN;
-        wake_cmd.velocity = 0.0;
-        wake_cmd.maximum_torque = 0.0;
-        wake_cmd.kp_scale = 0.0;
-        wake_cmd.kd_scale = 0.0;
-        motors[4]->SetPosition(wake_cmd, &position_fmt);
-      }
+      // When XBee control is idle, SetPosition() traffic stops and abs_position can remain NaN.
+      // Refresh encoder data with a low-rate explicit query in that case.
+      static unsigned long lastM4M5ForcedQuery = 0;
+      bool needForcedQuery = (!xbeeControlActive) || !isfinite(m4_vals.abs_position) || !isfinite(m5_vals.abs_position);
+      if (needForcedQuery && (millis() - lastM4M5ForcedQuery > 250)) {
+        Moteus::Query::Format query_fmt;
+        query_fmt.mode = Moteus::kInt8;
+        query_fmt.position = Moteus::kFloat;
+        query_fmt.abs_position = Moteus::kFloat;
+        query_fmt.motor_temperature = Moteus::kInt8;
 
-      if ((!isfinite(m4_vals.abs_position) && !isfinite(m4_vals.position)) ||
-          (!isfinite(m5_vals.abs_position) && !isfinite(m5_vals.position))) {
-        can_bus1.poll();
-        delay(3);
         motors[3]->SetQuery(&query_fmt);
         motors[4]->SetQuery(&query_fmt);
         can_bus1.poll();
-        delay(3);
+        delay(2);
+
         m4_vals = motors[3]->last_result().values;
         m5_vals = motors[4]->last_result().values;
+        lastM4M5ForcedQuery = millis();
       }
 
-      float m4_pos = isfinite(m4_vals.abs_position) ? m4_vals.abs_position : m4_vals.position;
-      float m5_pos = isfinite(m5_vals.abs_position) ? m5_vals.abs_position : m5_vals.position;
-      
-      // Apply zero offset: 0.5를 0점으로
-      m4_pos -= 0.5;
-      m5_pos -= 0.5;
-    
-      // Calculate Axis1, Axis2 using differential kinematics
-      cachedM4M5_Axis1 = (m4_pos + m5_pos) / 2.0;  // Axis1 = (M4 + M5) / 2
-      cachedM4M5_Axis2 = (m4_pos - m5_pos) / 2.0;  // Axis2 = (M4 - M5) / 2
-    
+      static uint8_t m4_nan_count = 0;
+      static uint8_t m5_nan_count = 0;
+
+      if (!isfinite(m4_vals.abs_position)) {
+        m4_nan_count++;
+        if (m4_nan_count >= 5) {
+          Serial.println(F("[WARN] M4 abs_position NaN - no encoder data!"));
+          m4_nan_count = 0;
+        }
+      } else { m4_nan_count = 0; }
+
+      if (!isfinite(m5_vals.abs_position)) {
+        m5_nan_count++;
+        if (m5_nan_count >= 5) {
+          Serial.println(F("[WARN] M5 abs_position NaN - no encoder data!"));
+          m5_nan_count = 0;
+        }
+      } else { m5_nan_count = 0; }
+
+      float m4_pos = isfinite(m4_vals.abs_position) ? m4_vals.abs_position - 0.5f : cachedM4M5_Axis1;
+      float m5_pos = isfinite(m5_vals.abs_position) ? m5_vals.abs_position - 0.5f : cachedM4M5_Axis2;
+
+      // A1 = M4 외부인코더 (차축), A2 = M5 외부인코더 (합축)
+      cachedM4M5_Axis1 = m4_pos;
+      cachedM4M5_Axis2 = m5_pos;
+
       // Debug print every 2 seconds
       static unsigned long lastM4M5Debug = 0;
       if (millis() - lastM4M5Debug > 2000) {
-        Serial.print(F("[Display] M4M5 Diff: M4="));
-        Serial.print(m4_pos, 4);
-        Serial.print(F(" M5="));
-        Serial.print(m5_pos, 4);
-        Serial.print(F(" Axis1="));
-        Serial.print(cachedM4M5_Axis1, 4);
-        Serial.print(F(" Axis2="));
-        Serial.println(cachedM4M5_Axis2, 4);
-        Serial.print(F("[Display] M4 raw: abs="));
-        Serial.print(m4_vals.abs_position, 4);
-        Serial.print(F(" pos="));
-        Serial.print(m4_vals.position, 4);
-        Serial.print(F(" | M5 raw: abs="));
-        Serial.print(m5_vals.abs_position, 4);
-        Serial.print(F(" pos="));
-        Serial.println(m5_vals.position, 4);
         lastM4M5Debug = millis();
+        Serial.print(F("[Display] M4(A1)="));
+        Serial.print(m4_pos, 4);
+        Serial.print(F(" M5(A2)="));
+        Serial.print(m5_pos, 4);
+        Serial.print(F(" | M4 raw: abs="));
+        Serial.print(m4_vals.abs_position, 4);
+        Serial.print(F(" | M5 raw: abs="));
+        Serial.println(m5_vals.abs_position, 4);
       }
     }
     lastM4M5Query = millis();

@@ -46,6 +46,13 @@ struct DifferentialJointConfig {
     float kd_scale;             // PID kd 스케일
     float accel_limit;          // 가속도 제한
     float velocity_limit_scale; // 속도 제한 배수
+    // true  = moteus가 외부인코더(출력축)를 primary로 사용 → velocity 그대로 전송
+    // false = moteus가 내부(모터축) 기준 → velocity *= 1/gear_ratio 변환 필요
+    bool motor_uses_external_encoder_primary;
+    // 외부인코더 방향 부호 (+1.0 또는 -1.0)
+    // 모터 양수 회전 시 외부인코더가 증가하면 +1, 감소하면 -1
+    float motor1_sign;
+    float motor2_sign;
     
     // 캐시 변수 포인터 (디스플레이용)
     float* cache_axis1_current;

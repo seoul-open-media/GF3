@@ -67,13 +67,20 @@ void parseShoulderCommand(const uint8_t* data) {
 void parseElbowCommand(const uint8_t* data) {
   // Axis1: -60° ~ +60° (-0.1667 ~ +0.1667 rev)
   // Axis2: 0° ~ +100° (0 ~ +0.2778 rev)
-  motorTargets[3] = ((data[6] / 255.0) * 120.0 - 60.0) / 360.0;  // Axis1: -60~+60°
-  motorTargets[4] = (data[5] / 255.0) * 0.2778;  // Axis2: 0~100°
+  float axis1_target_raw = ((data[6] / 255.0f) * 120.0f - 60.0f) / 360.0f;  // Axis1: -60~+60°
+  float axis2_target_raw = (data[5] / 255.0f) * 0.2778f;  // Axis2: 0~100°
+
+  // Test mode: direct mapping without slew filtering.
+  motorTargets[3] = axis1_target_raw;
+  motorTargets[4] = axis2_target_raw;
   
-  // Quadratic curve for smoother low-speed control
+  // Progressive speed mapping: preserve low-speed resolution while increasing
+  // maximum speed.
   float le_vel_norm = data[7] / 255.0;
   xbeeRawElbowVel = data[7];
-  motorVelocities[3] = motorVelocities[4] = 0.1 + le_vel_norm * le_vel_norm * 4.9; // 0.1 ~ 5.0 rev/s
+  float le_curve = le_vel_norm * le_vel_norm * le_vel_norm * le_vel_norm * le_vel_norm;  // quintic for wider mid/high resolution
+  float elbow_speed = 0.32f + le_curve * (960.0f - 0.32f);
+  motorVelocities[3] = motorVelocities[4] = elbow_speed; // 0.32 ~ 960.0 rev/s
 }
 
 // Parse M6 (Left Wrist X) command from XBee data
@@ -96,7 +103,11 @@ void updateXBee() {
   unsigned long currentTime = millis();
   
   if (Serial4.available() > 0 && (currentTime - lastDebugTime > 1000)) {
-    // XBee buffer debug disabled to reduce noise
+    Serial.print(F("[XBee] Buffer bytes available: "));
+    Serial.println(Serial4.available());
+    lastDebugTime = currentTime;
+  } else if (Serial4.available() == 0 && (currentTime - lastDebugTime > 2000)) {
+    Serial.println(F("[XBee] No data received"));
     lastDebugTime = currentTime;
   }
   
@@ -124,13 +135,13 @@ void updateXBee() {
         // Second byte is not 0xFF, reset and discard
         foundFirstHeader = false;
         Serial4.read();
-        // Serial.print(F("[XBee] Second byte not 0xFF, got: 0x"));
-        // Serial.println(byte, HEX);
+        Serial.print(F("[XBee] Second byte not 0xFF, got: 0x"));
+        Serial.println(byte, HEX);
         continue;
       }
       
       // Good header found, read complete packet
-      // Serial.println(F("[XBee] Found complete header 0xFF 0xFF, reading packet..."));
+      Serial.println(F("[XBee] Found complete header 0xFF 0xFF, reading packet..."));
       Serial4.read(); // Consume second header
       
       uint8_t data[23];
@@ -141,21 +152,21 @@ void updateXBee() {
       // Read and verify end-byte
       uint8_t endByte = Serial4.read();
       if (endByte != 0xFE) {
-        // Serial.print(F("[XBee] Invalid end-byte, expected 0xFE got: 0x"));
-        // Serial.println(endByte, HEX);
+        Serial.print(F("[XBee] Invalid end-byte, expected 0xFE got: 0x"));
+        Serial.println(endByte, HEX);
         foundFirstHeader = false; // Reset for next packet
         continue; // Skip this invalid packet
       }
       
       foundFirstHeader = false; // Reset for next packet
       
-      // Debug: Print validated packet (disabled)
-      // Serial.print(F("[XBee] VALIDATED packet (26 bytes): 0xFF 0xFF "));
-      // for (int i = 0; i < 23; i++) {
-      //   Serial.print(data[i]);
-      //   Serial.print(F(" "));
-      // }
-      // Serial.println(F("0xFE"));
+      // Debug: Print validated packet
+      Serial.print(F("[XBee] VALIDATED packet: 0xFF 0xFF "));
+      for (int i = 0; i < 23; i++) {
+        Serial.print(data[i]);
+        Serial.print(F(" "));
+      }
+      Serial.println(F("0xFE"));
       
       // Update raw data values for display
       xbeeRawM1 = data[0];
@@ -225,7 +236,7 @@ void updateXBeeControl() {
   if (!xbeeControlActive) return;
   
   static unsigned long lastUpdate = 0;
-  if (millis() - lastUpdate < 40) return;   // 25Hz update rate
+  if (millis() - lastUpdate < 10) return;   // 100Hz update rate
   lastUpdate = millis();
   
   // Motor values are already queried and cached by queryMotorsForDisplay()
@@ -239,7 +250,41 @@ void updateXBeeControl() {
       controlDifferentialJoint(shoulder_config, can_bus1, false);  // M2/M3
     }
     
-    if (checkAndClearMotorFault(3, can_bus1) && checkAndClearMotorFault(4, can_bus1)) {
+    // M4/M5 디버그 (1초마다 - 모터 응답 상태 요약)
+    static unsigned long lastM45Debug = 0;
+    if (millis() - lastM45Debug > 1000) {
+      lastM45Debug = millis();
+      auto m4v = motors[3]->last_result().values;
+      auto m5v = motors[4]->last_result().values;
+      char dbuf[200];
+      snprintf(dbuf, sizeof(dbuf),
+          "[M45-STATE] M4: mode=%d fault=%d abs=%.4f vel=%.3f | M5: mode=%d fault=%d abs=%.4f vel=%.3f\n"
+          "[M45-STATE] targets: M4=%.3f(%.1f°) M5=%.3f(%.1f°) speed=%.2f raw=%u\n",
+          (int)m4v.mode, (int)m4v.fault, m4v.abs_position, m4v.velocity,
+          (int)m5v.mode, (int)m5v.fault, m5v.abs_position, m5v.velocity,
+          motorTargets[3], motorTargets[3]*360.0f,
+          motorTargets[4], motorTargets[4]*360.0f,
+          motorVelocities[3], (unsigned)xbeeRawElbowVel);
+      Serial.write(dbuf);
+    }
+    // M4/M5 fault 상태 체크 후 제어
+    bool f3_ok = checkAndClearMotorFault(3, can_bus1);
+    bool f4_ok = checkAndClearMotorFault(4, can_bus1);
+    if (!f3_ok || !f4_ok) {
+      // Safety: if either differential motor is faulted, stop both motors.
+      // Prevents one-sided drive load while the paired motor is fault-clearing.
+      motors[3]->MakeStop();
+      motors[4]->MakeStop();
+      static unsigned long lastFaultLog = 0;
+      if (millis() - lastFaultLog > 500) {
+        lastFaultLog = millis();
+        Serial.print(F("[M45-SKIP] fault check: M4_ok="));
+        Serial.print(f3_ok);
+        Serial.print(F(" M5_ok="));
+        Serial.println(f4_ok);
+      }
+    }
+    if (f3_ok && f4_ok) {
       controlDifferentialJoint(elbow_config, can_bus1, false);  // M4/M5
     }
     

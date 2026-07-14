@@ -28,12 +28,23 @@ bool bus1_ok = false;
 //——————————————————————————————————————————————————————————————————————————————
 
 // Left Arm - Bus 1
-Moteus motor1(can_bus1, []() { Moteus::Options o; o.id = LEFT_SHOULDER_Z; return o; }());
-Moteus motor2(can_bus1, []() { Moteus::Options o; o.id = LEFT_SHOULDER_DIFF_M1; return o; }());
-Moteus motor3(can_bus1, []() { Moteus::Options o; o.id = LEFT_SHOULDER_DIFF_M2; return o; }());
-Moteus motor4(can_bus1, []() { Moteus::Options o; o.id = LEFT_ELBOW_DIFF_M1; return o; }());
-Moteus motor5(can_bus1, []() { Moteus::Options o; o.id = LEFT_ELBOW_DIFF_M2; return o; }());
-Moteus motor6(can_bus1, []() { Moteus::Options o; o.id = LEFT_WRIST_X; return o; }());
+// IMPORTANT: abs_position must be in query_format so every SetPosition() response
+// returns the external encoder value. Without this, last_result().abs_position = NaN
+// after every control command, breaking position feedback.
+auto makeOpts = [](int id) {
+  Moteus::Options o;
+  o.id = id;
+  o.query_format.abs_position = Moteus::kFloat;  // external encoder (필수)
+  o.query_format.motor_temperature = Moteus::kInt8;
+  o.query_format.fault = Moteus::kInt8;
+  return o;
+};
+Moteus motor1(can_bus1, makeOpts(LEFT_SHOULDER_Z));
+Moteus motor2(can_bus1, makeOpts(LEFT_SHOULDER_DIFF_M1));
+Moteus motor3(can_bus1, makeOpts(LEFT_SHOULDER_DIFF_M2));
+Moteus motor4(can_bus1, makeOpts(LEFT_ELBOW_DIFF_M1));
+Moteus motor5(can_bus1, makeOpts(LEFT_ELBOW_DIFF_M2));
+Moteus motor6(can_bus1, makeOpts(LEFT_WRIST_X));
 
 // Array of motor pointers for easy iteration
 Moteus* motors[14] = {
