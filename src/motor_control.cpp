@@ -204,6 +204,85 @@ bool controlDifferentialJoint(
     // Errors
     float axis1_error = axis1_target - axis1_current;
     float axis2_error = axis2_target - axis2_current;
+
+    // Stuck encoder detection for differential joints:
+    // if encoder positions are unchanged for N cycles while movement is commanded,
+    // stop this joint pair and show an error on display.
+    static bool enc_init[14] = {false};
+    static float prev_m1_pos[14] = {0.0f};
+    static float prev_m2_pos[14] = {0.0f};
+    static uint8_t same_count[14] = {0};
+    static bool stuck_latched[14] = {false};
+    static unsigned long last_stuck_log_ms[14] = {0};
+
+    const float same_pos_eps = 0.00005f;      // ~0.018 deg in rev units
+    const uint8_t same_count_threshold = 10;  // 10 consecutive control cycles
+    const float min_cmd_speed_for_check = 2.0f;
+    const float min_err_deg_for_check = 3.0f;
+
+    if (!enc_init[m1_id]) {
+        prev_m1_pos[m1_id] = m1_pos;
+        prev_m2_pos[m1_id] = m2_pos;
+        enc_init[m1_id] = true;
+    }
+
+    bool same_pos = (fabs(m1_pos - prev_m1_pos[m1_id]) < same_pos_eps) &&
+                    (fabs(m2_pos - prev_m2_pos[m1_id]) < same_pos_eps);
+    if (same_pos) {
+        if (same_count[m1_id] < 255) same_count[m1_id]++;
+    } else {
+        same_count[m1_id] = 0;
+        if (stuck_latched[m1_id]) {
+            stuck_latched[m1_id] = false;
+            if (m1_id == 3 && m2_id == 4) {
+                displayStatus("M45 ENCODER OK");
+            } else {
+                displayStatus("DIFF ENCODER OK");
+            }
+        }
+    }
+
+    prev_m1_pos[m1_id] = m1_pos;
+    prev_m2_pos[m1_id] = m2_pos;
+
+    float axis1_err_deg_pre = fabs(axis1_error) * 360.0f;
+    float axis2_err_deg_pre = fabs(axis2_error) * 360.0f;
+    bool movement_commanded = (joint_velocity >= min_cmd_speed_for_check) &&
+                              ((axis1_err_deg_pre >= min_err_deg_for_check) ||
+                               (axis2_err_deg_pre >= min_err_deg_for_check));
+
+    if (!stuck_latched[m1_id] && movement_commanded && same_count[m1_id] >= same_count_threshold) {
+        stuck_latched[m1_id] = true;
+        if (m1_id == 3 && m2_id == 4) {
+            displayStatus("ERR M45 ENCODER");
+        } else {
+            displayStatus("ERR DIFF ENCODER");
+        }
+    }
+
+    if (stuck_latched[m1_id]) {
+        motors[m1_id]->MakeStop();
+        motors[m2_id]->MakeStop();
+        can_bus.poll();
+
+        unsigned long now_ms = millis();
+        if (now_ms - last_stuck_log_ms[m1_id] > 500) {
+            last_stuck_log_ms[m1_id] = now_ms;
+            Serial.print(F("[DIFF-STUCK] M"));
+            Serial.print(m1_id + 1);
+            Serial.print(F("/M"));
+            Serial.print(m2_id + 1);
+            Serial.print(F(" encoder unchanged x"));
+            Serial.print(same_count[m1_id]);
+            Serial.print(F(" | err="));
+            Serial.print(axis1_err_deg_pre, 1);
+            Serial.print(F("/"));
+            Serial.print(axis2_err_deg_pre, 1);
+            Serial.print(F(" deg | speed="));
+            Serial.println(joint_velocity, 2);
+        }
+        return false;
+    }
     
     // Adaptive deadband
     float err_deg = sqrt(axis1_error*axis1_error + axis2_error*axis2_error) * 360.0;
