@@ -132,6 +132,22 @@ class GF3UsbControlGui:
         self.rx_other_count = 0
         self.last_rx_other_line = ""
 
+        self.timeline_keyframes = []
+        self.timeline_playing = False
+        self.timeline_paused = False
+        self.timeline_start_wall = 0.0
+        self.timeline_elapsed_at_pause = 0.0
+        self.timeline_loop_var = tk.BooleanVar(value=False)
+        self.timeline_time_var = tk.DoubleVar(value=0.0)
+        self.timeline_status_var = tk.StringVar(value="Timeline: idle")
+        self.timeline_scrub_var = tk.DoubleVar(value=0.0)
+        self.timeline_window = None
+        self.timeline_listbox = None
+        self.timeline_scrub_scale = None
+        self._timeline_scrub_internal_update = False
+        self.timeline_drag_from_idx = None
+        self.timeline_drag_target_idx = None
+
         self._build_ui()
         self._refresh_ports()
 
@@ -275,6 +291,8 @@ class GF3UsbControlGui:
         ttk.Button(btns, text="Center Pose", command=self._center_pose).pack(side=tk.LEFT, padx=4)
         ttk.Button(btns, text="USB Stop", command=self._usb_stop).pack(side=tk.LEFT, padx=4)
         ttk.Button(btns, text="USB Ping", command=lambda: self._send_line("USBPING")).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Timeline Editor", command=self._open_timeline_editor).pack(side=tk.LEFT, padx=10)
+        ttk.Label(btns, textvariable=self.timeline_status_var, foreground="#1d3557").pack(side=tk.LEFT, padx=8)
 
     def _build_graphs(self, parent: ttk.Frame) -> None:
         # Per-row mini charts so each motor control row shares the same y-level as its graphs.
@@ -419,6 +437,8 @@ class GF3UsbControlGui:
             return False
 
     def _center_pose(self) -> None:
+        if self.timeline_playing:
+            return
         self.slider_vars["m1_pos_deg"].set(0.0)
         self.slider_vars["sh_x_deg"].set(0.0)
         self.slider_vars["sh_y_deg"].set(0.0)
@@ -428,7 +448,419 @@ class GF3UsbControlGui:
         self._control_dirty = True
 
     def _on_control_changed(self, _value: str = "") -> None:
+        if self.timeline_playing:
+            return
         self._control_dirty = True
+
+    def _open_timeline_editor(self) -> None:
+        if self.timeline_window is not None and self.timeline_window.winfo_exists():
+            self.timeline_window.deiconify()
+            self.timeline_window.lift()
+            self.timeline_window.focus_force()
+            self._refresh_keyframe_list()
+            return
+
+        self.timeline_window = tk.Toplevel(self.root)
+        self.timeline_window.title("GF3 Timeline Editor")
+        self.timeline_window.geometry("900x420")
+
+        container = ttk.Frame(self.timeline_window, padding=8)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        row1 = ttk.Frame(container)
+        row1.pack(fill=tk.X)
+        ttk.Label(row1, text="Time (s)").pack(side=tk.LEFT)
+        ttk.Entry(row1, textvariable=self.timeline_time_var, width=8).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="Add Current", command=self._add_keyframe_current).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="Update Selected", command=self._update_selected_keyframe_current).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="Delete Selected", command=self._delete_selected_keyframe).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="Clear", command=self._clear_keyframes).pack(side=tk.LEFT, padx=4)
+
+        row2 = ttk.Frame(container)
+        row2.pack(fill=tk.X, pady=6)
+        ttk.Button(row2, text="Play", command=self._play_timeline).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row2, text="Pause", command=self._pause_timeline).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row2, text="Stop", command=self._stop_timeline).pack(side=tk.LEFT, padx=4)
+        ttk.Checkbutton(row2, text="Loop", variable=self.timeline_loop_var).pack(side=tk.LEFT, padx=8)
+        ttk.Button(row2, text="Apply Selected Pose", command=self._apply_selected_keyframe_pose).pack(side=tk.LEFT, padx=8)
+        ttk.Button(row2, text="Set Selected Time <- Scrub", command=self._set_selected_time_from_scrub).pack(side=tk.LEFT, padx=8)
+        ttk.Label(row2, textvariable=self.timeline_status_var, foreground="#1d3557").pack(side=tk.LEFT, padx=12)
+
+        row3 = ttk.Frame(container)
+        row3.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row3, text="Scrub (s)").pack(side=tk.LEFT)
+        self.timeline_scrub_scale = tk.Scale(
+            row3,
+            variable=self.timeline_scrub_var,
+            from_=0.0,
+            to=1.0,
+            orient=tk.HORIZONTAL,
+            resolution=0.01,
+            length=560,
+            command=self._on_timeline_scrub_changed,
+        )
+        self.timeline_scrub_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        ttk.Label(row3, textvariable=self.timeline_scrub_var, width=8).pack(side=tk.LEFT)
+
+        self.timeline_listbox = tk.Listbox(container, height=14)
+        self.timeline_listbox.pack(fill=tk.BOTH, expand=True)
+        self.timeline_listbox.bind("<<ListboxSelect>>", self._on_select_keyframe)
+        self.timeline_listbox.bind("<ButtonPress-1>", self._on_timeline_drag_start)
+        self.timeline_listbox.bind("<B1-Motion>", self._on_timeline_drag_motion)
+        self.timeline_listbox.bind("<ButtonRelease-1>", self._on_timeline_drag_release)
+
+        self.timeline_window.protocol("WM_DELETE_WINDOW", self._close_timeline_editor)
+        self._refresh_keyframe_list()
+        self._update_timeline_scrub_range()
+
+    def _close_timeline_editor(self) -> None:
+        if self.timeline_window is not None and self.timeline_window.winfo_exists():
+            self.timeline_window.destroy()
+        self.timeline_window = None
+        self.timeline_listbox = None
+
+    def _on_select_keyframe(self, _event=None) -> None:
+        if self.timeline_listbox is None:
+            return
+        sel = self.timeline_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.timeline_keyframes):
+            t_sel = float(self.timeline_keyframes[idx]["t"])
+            self.timeline_time_var.set(t_sel)
+            self._set_timeline_scrub_time(t_sel)
+
+    def _on_timeline_drag_start(self, event) -> None:
+        if self.timeline_listbox is None:
+            return
+        idx = self.timeline_listbox.nearest(event.y)
+        if 0 <= idx < len(self.timeline_keyframes):
+            self.timeline_drag_from_idx = idx
+            self._set_drag_insertion_guide(idx)
+
+    def _on_timeline_drag_motion(self, event) -> None:
+        if self.timeline_listbox is None:
+            return
+        idx = self.timeline_listbox.nearest(event.y)
+        if 0 <= idx < len(self.timeline_keyframes):
+            self.timeline_listbox.selection_clear(0, tk.END)
+            self.timeline_listbox.selection_set(idx)
+            self.timeline_listbox.activate(idx)
+            self._set_drag_insertion_guide(idx)
+
+    def _on_timeline_drag_release(self, event) -> None:
+        if self.timeline_listbox is None:
+            self.timeline_drag_from_idx = None
+            self.timeline_drag_target_idx = None
+            return
+
+        from_idx = self.timeline_drag_from_idx
+        self.timeline_drag_from_idx = None
+        self._clear_drag_insertion_guide()
+        if from_idx is None:
+            return
+
+        to_idx = self.timeline_listbox.nearest(event.y)
+        if to_idx < 0:
+            to_idx = 0
+        if to_idx >= len(self.timeline_keyframes):
+            to_idx = len(self.timeline_keyframes) - 1
+
+        self._reorder_keyframe(from_idx, to_idx)
+
+    def _clear_drag_insertion_guide(self) -> None:
+        if self.timeline_listbox is None:
+            return
+        if self.timeline_drag_target_idx is None:
+            return
+        try:
+            self.timeline_listbox.itemconfig(self.timeline_drag_target_idx, background="", foreground="")
+        except Exception:
+            pass
+        self.timeline_drag_target_idx = None
+
+    def _set_drag_insertion_guide(self, idx: int) -> None:
+        if self.timeline_listbox is None:
+            return
+        if idx == self.timeline_drag_target_idx:
+            return
+        self._clear_drag_insertion_guide()
+        try:
+            self.timeline_listbox.itemconfig(idx, background="#d9edf7", foreground="#0b3d5b")
+            self.timeline_drag_target_idx = idx
+        except Exception:
+            self.timeline_drag_target_idx = None
+
+    def _reorder_keyframe(self, from_idx: int, to_idx: int) -> None:
+        if from_idx == to_idx:
+            return
+        if not (0 <= from_idx < len(self.timeline_keyframes)):
+            return
+        if not (0 <= to_idx < len(self.timeline_keyframes)):
+            return
+
+        # Keep the existing time grid but move poses/order by drag-and-drop.
+        time_grid = [float(kf["t"]) for kf in self.timeline_keyframes]
+        moved = self.timeline_keyframes.pop(from_idx)
+        self.timeline_keyframes.insert(to_idx, moved)
+        for i, kf in enumerate(self.timeline_keyframes):
+            kf["t"] = time_grid[i]
+
+        self._refresh_keyframe_list()
+        if self.timeline_listbox is not None:
+            self.timeline_listbox.selection_clear(0, tk.END)
+            self.timeline_listbox.selection_set(to_idx)
+            self.timeline_listbox.activate(to_idx)
+        self.timeline_status_var.set(f"Timeline: moved keyframe {from_idx} -> {to_idx}")
+
+    def _capture_pose(self) -> dict:
+        return {
+            "m1_pos_deg": self.slider_vars["m1_pos_deg"].get(),
+            "m1_vel": self.slider_vars["m1_vel"].get(),
+            "sh_x_deg": self.slider_vars["sh_x_deg"].get(),
+            "sh_y_deg": self.slider_vars["sh_y_deg"].get(),
+            "sh_vel": self.slider_vars["sh_vel"].get(),
+            "el_x_deg": self.slider_vars["el_x_deg"].get(),
+            "el_y_deg": self.slider_vars["el_y_deg"].get(),
+            "el_vel": self.slider_vars["el_vel"].get(),
+            "m6_pos_deg": self.slider_vars["m6_pos_deg"].get(),
+            "m6_vel": self.slider_vars["m6_vel"].get(),
+        }
+
+    def _apply_pose(self, pose: dict) -> None:
+        for key, value in pose.items():
+            if key in self.slider_vars:
+                self.slider_vars[key].set(value)
+        self._control_dirty = True
+
+    def _refresh_keyframe_list(self) -> None:
+        if self.timeline_listbox is None:
+            return
+        self.timeline_listbox.delete(0, tk.END)
+        for idx, kf in enumerate(self.timeline_keyframes):
+            self.timeline_listbox.insert(
+                tk.END,
+                f"{idx:02d}  t={kf['t']:.2f}s  m1={kf['pose']['m1_pos_deg']:+.1f} sh=({kf['pose']['sh_x_deg']:+.1f},{kf['pose']['sh_y_deg']:+.1f}) el=({kf['pose']['el_x_deg']:+.1f},{kf['pose']['el_y_deg']:+.1f}) m6={kf['pose']['m6_pos_deg']:+.1f}",
+            )
+        self._clear_drag_insertion_guide()
+        self._update_timeline_scrub_range()
+
+    def _add_keyframe_current(self) -> None:
+        t = max(0.0, float(self.timeline_time_var.get()))
+        pose = self._capture_pose()
+        self.timeline_keyframes.append({"t": t, "pose": pose})
+        self.timeline_keyframes.sort(key=lambda x: x["t"])
+        self._refresh_keyframe_list()
+        self.timeline_status_var.set(f"Timeline: {len(self.timeline_keyframes)} keyframes")
+        self._set_timeline_scrub_time(t)
+
+    def _update_selected_keyframe_current(self) -> None:
+        if self.timeline_listbox is None:
+            return
+        sel = self.timeline_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.timeline_keyframes):
+            self.timeline_keyframes[idx]["t"] = max(0.0, float(self.timeline_time_var.get()))
+            self.timeline_keyframes[idx]["pose"] = self._capture_pose()
+            self._normalize_keyframe_times(refresh_ui=True)
+            self.timeline_status_var.set(f"Timeline: updated keyframe {idx}")
+
+    def _delete_selected_keyframe(self) -> None:
+        if self.timeline_listbox is None:
+            return
+        sel = self.timeline_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.timeline_keyframes):
+            self.timeline_keyframes.pop(idx)
+            self._refresh_keyframe_list()
+            self.timeline_status_var.set(f"Timeline: {len(self.timeline_keyframes)} keyframes")
+
+    def _clear_keyframes(self) -> None:
+        self._stop_timeline()
+        self.timeline_keyframes.clear()
+        self._refresh_keyframe_list()
+        self._set_timeline_scrub_time(0.0)
+        self.timeline_status_var.set("Timeline: cleared")
+
+    def _apply_selected_keyframe_pose(self) -> None:
+        if self.timeline_listbox is None:
+            return
+        sel = self.timeline_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.timeline_keyframes):
+            self._apply_pose(self.timeline_keyframes[idx]["pose"])
+            self.timeline_status_var.set(f"Timeline: applied keyframe {idx}")
+
+    def _play_timeline(self) -> None:
+        if len(self.timeline_keyframes) < 2:
+            self.timeline_status_var.set("Timeline: need >=2 keyframes")
+            return
+        self._normalize_keyframe_times()
+        if self.timeline_paused:
+            self.timeline_start_wall = time.time() - self.timeline_elapsed_at_pause
+        else:
+            self.timeline_start_wall = time.time()
+            self.timeline_elapsed_at_pause = 0.0
+        self.timeline_playing = True
+        self.timeline_paused = False
+        self.timeline_status_var.set("Timeline: playing")
+
+    def _pause_timeline(self) -> None:
+        if not self.timeline_playing:
+            return
+        self.timeline_elapsed_at_pause = max(0.0, time.time() - self.timeline_start_wall)
+        self.timeline_playing = False
+        self.timeline_paused = True
+        self.timeline_status_var.set(f"Timeline: paused @ {self.timeline_elapsed_at_pause:.2f}s")
+
+    def _stop_timeline(self) -> None:
+        self.timeline_playing = False
+        self.timeline_paused = False
+        self.timeline_elapsed_at_pause = 0.0
+        self._set_timeline_scrub_time(0.0)
+        self.timeline_status_var.set("Timeline: stopped")
+
+    def _interpolate_pose(self, a: dict, b: dict, alpha: float) -> dict:
+        out = {}
+        for key in a:
+            out[key] = a[key] + (b[key] - a[key]) * alpha
+        return out
+
+    def _normalize_keyframe_times(self, refresh_ui: bool = True) -> None:
+        if not self.timeline_keyframes:
+            return
+        self.timeline_keyframes.sort(key=lambda x: x["t"])
+        min_step = 0.01
+        prev_t = float(self.timeline_keyframes[0]["t"])
+        self.timeline_keyframes[0]["t"] = max(0.0, prev_t)
+        for i in range(1, len(self.timeline_keyframes)):
+            t = max(0.0, float(self.timeline_keyframes[i]["t"]))
+            if t <= prev_t:
+                t = prev_t + min_step
+            self.timeline_keyframes[i]["t"] = t
+            prev_t = t
+        if refresh_ui:
+            self._refresh_keyframe_list()
+
+    def _pose_at_time(self, t: float):
+        if not self.timeline_keyframes:
+            return None
+        if len(self.timeline_keyframes) == 1:
+            return self.timeline_keyframes[0]["pose"]
+
+        if t <= self.timeline_keyframes[0]["t"]:
+            return self.timeline_keyframes[0]["pose"]
+        if t >= self.timeline_keyframes[-1]["t"]:
+            return self.timeline_keyframes[-1]["pose"]
+
+        left = self.timeline_keyframes[0]
+        right = self.timeline_keyframes[-1]
+        for i in range(len(self.timeline_keyframes) - 1):
+            a = self.timeline_keyframes[i]
+            b = self.timeline_keyframes[i + 1]
+            if t <= b["t"]:
+                left, right = a, b
+                break
+
+        dt = max(1e-6, right["t"] - left["t"])
+        alpha = min(1.0, max(0.0, (t - left["t"]) / dt))
+        return self._interpolate_pose(left["pose"], right["pose"], alpha)
+
+    def _update_timeline_scrub_range(self) -> None:
+        if self.timeline_scrub_scale is None:
+            return
+        t_end = max((float(kf["t"]) for kf in self.timeline_keyframes), default=1.0)
+        t_end = max(1.0, float(t_end))
+        self.timeline_scrub_scale.configure(to=t_end)
+
+    def _set_timeline_scrub_time(self, t: float) -> None:
+        self._timeline_scrub_internal_update = True
+        try:
+            self.timeline_scrub_var.set(max(0.0, t))
+        finally:
+            self._timeline_scrub_internal_update = False
+
+    def _on_timeline_scrub_changed(self, value: str) -> None:
+        if self._timeline_scrub_internal_update:
+            return
+        if not self.timeline_keyframes:
+            return
+        try:
+            t = max(0.0, float(value))
+        except ValueError:
+            return
+
+        t_end = self.timeline_keyframes[-1]["t"]
+        if t_end > 0.0:
+            t = min(t, t_end)
+
+        self.timeline_time_var.set(t)
+        pose = self._pose_at_time(t)
+        if pose is not None:
+            self._apply_pose(pose)
+
+        if self.timeline_playing:
+            self.timeline_start_wall = time.time() - t
+        elif self.timeline_paused:
+            self.timeline_elapsed_at_pause = t
+
+        self.timeline_status_var.set(f"Timeline: scrub t={t:.2f}s")
+
+    def _set_selected_time_from_scrub(self) -> None:
+        if self.timeline_listbox is None:
+            return
+        sel = self.timeline_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.timeline_keyframes):
+            self.timeline_keyframes[idx]["t"] = max(0.0, float(self.timeline_scrub_var.get()))
+            self._normalize_keyframe_times(refresh_ui=True)
+            self.timeline_status_var.set(f"Timeline: moved keyframe {idx} to t={self.timeline_scrub_var.get():.2f}s")
+
+    def _update_timeline_playback(self) -> None:
+        if not self.timeline_playing or len(self.timeline_keyframes) < 2:
+            return
+
+        elapsed = max(0.0, time.time() - self.timeline_start_wall)
+        t_end = self.timeline_keyframes[-1]["t"]
+        if t_end <= 0.0:
+            self._apply_pose(self.timeline_keyframes[-1]["pose"])
+            self._stop_timeline()
+            return
+
+        t = elapsed
+        if elapsed > t_end:
+            if self.timeline_loop_var.get():
+                t = elapsed % t_end
+            else:
+                self._apply_pose(self.timeline_keyframes[-1]["pose"])
+                self._stop_timeline()
+                return
+
+        left = self.timeline_keyframes[0]
+        right = self.timeline_keyframes[-1]
+        for i in range(len(self.timeline_keyframes) - 1):
+            a = self.timeline_keyframes[i]
+            b = self.timeline_keyframes[i + 1]
+            if a["t"] <= t <= b["t"]:
+                left, right = a, b
+                break
+
+        dt = max(1e-6, right["t"] - left["t"])
+        alpha = (t - left["t"]) / dt
+        alpha = min(1.0, max(0.0, alpha))
+        pose = self._interpolate_pose(left["pose"], right["pose"], alpha)
+        self._apply_pose(pose)
+        self._set_timeline_scrub_time(t)
+        self.timeline_status_var.set(f"Timeline: playing t={t:.2f}/{t_end:.2f}s")
 
     def _usb_stop(self) -> None:
         self._send_line("USBSTOP")
@@ -477,6 +909,8 @@ class GF3UsbControlGui:
     def _control_tick(self) -> None:
         now = time.time()
         try:
+            self._update_timeline_playback()
+
             send_periodic_due = (now - self.last_send) >= 0.05
             if self.serial_port and self.control_enabled.get() and (self._control_dirty or send_periodic_due):
                 # Keep controller active even if firmware side drops out intermittently.
