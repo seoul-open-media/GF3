@@ -13,6 +13,7 @@ extern Moteus::PositionMode::Format position_fmt;
 extern float motorTargets[14];
 extern float motorVelocities[14];
 extern bool motorSettled[14];
+extern bool motorEngaged[14];
 
 // Global flags
 extern volatile bool interruptCommand;

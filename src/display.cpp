@@ -102,7 +102,7 @@ void updateDisplay() {
   
   // Debug: print occasionally to confirm display is updating
   static unsigned long lastDisplayDebug = 0;
-  if (DEBUG_SERIAL && currentTime - lastDisplayDebug > 2000) {
+  if (false && DEBUG_SERIAL && currentTime - lastDisplayDebug > 2000) {
     Serial.println(F("[Display] Updating..."));
     lastDisplayDebug = currentTime;
   }
@@ -500,7 +500,7 @@ void queryMotorsForDisplay() {
 
       // Debug print every 2 seconds
       static unsigned long lastM4M5Debug = 0;
-      if (millis() - lastM4M5Debug > 2000) {
+      if (false && millis() - lastM4M5Debug > 2000) {
         lastM4M5Debug = millis();
         Serial.print(F("[Display] M4(A1)="));
         Serial.print(m4_pos, 4);
@@ -549,7 +549,7 @@ void queryMotorsForDisplay() {
 
       // Optional debug every 2s
       static unsigned long lastM2M3Debug = 0;
-      if (millis() - lastM2M3Debug > 2000) {
+      if (false && millis() - lastM2M3Debug > 2000) {
         Serial.print(F("[Display] M2M3 Diff: M2="));
         Serial.print(m2_pos, 4);
         Serial.print(F(" M3="));

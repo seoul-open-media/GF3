@@ -123,6 +123,18 @@ bool controlDifferentialJoint(
 ) {
     int m1_id = config.motor1_id;
     int m2_id = config.motor2_id;
+    bool m1_engaged = motorEngaged[m1_id];
+    bool m2_engaged = motorEngaged[m2_id];
+
+    // If both axes are disengaged, keep both motors torque-off.
+    if (!m1_engaged && !m2_engaged) {
+        motors[m1_id]->MakeStop();
+        motors[m2_id]->MakeStop();
+        can_bus.poll();
+        motorSettled[m1_id] = false;
+        motorSettled[m2_id] = false;
+        return false;
+    }
     
     // Check if we have valid targets
     if (motorTargets[m1_id] == 0.0 && motorTargets[m2_id] == 0.0) {
@@ -216,9 +228,10 @@ bool controlDifferentialJoint(
     static unsigned long last_stuck_log_ms[14] = {0};
 
     const float same_pos_eps = 0.00005f;      // ~0.018 deg in rev units
-    const uint8_t same_count_threshold = 10;  // 10 consecutive control cycles
-    const float min_cmd_speed_for_check = 2.0f;
-    const float min_err_deg_for_check = 3.0f;
+    // Avoid false-positive stuck detection when encoder query/update cadence is slower than control loop.
+    const uint8_t same_count_threshold = 80;  // ~0.8s at 100Hz loop
+    const float min_cmd_speed_for_check = 8.0f;
+    const float min_err_deg_for_check = 10.0f;
 
     if (!enc_init[m1_id]) {
         prev_m1_pos[m1_id] = m1_pos;
@@ -284,10 +297,16 @@ bool controlDifferentialJoint(
         return false;
     }
     
+    // Use the same differential control profile for M2/M3 and M4/M5.
+    // This keeps per-joint torque/velocity limits from each config unchanged.
+    bool shoulder_or_elbow_profile =
+        ((m1_id == 1 && m2_id == 2) || (m1_id == 3 && m2_id == 4));
+    const bool verbose_diff_debug = false;
+
     // Adaptive deadband
     float err_deg = sqrt(axis1_error*axis1_error + axis2_error*axis2_error) * 360.0;
     float deadband;
-    if (m1_id == 3 && m2_id == 4) {
+    if (shoulder_or_elbow_profile) {
         // Elbow: tighter deadband to avoid early hold and improve response.
         if (err_deg > 30.0f) deadband = 0.008f;      // 2.9°
         else if (err_deg > 10.0f) deadband = 0.005f; // 1.8°
@@ -298,8 +317,8 @@ bool controlDifferentialJoint(
         else deadband = 0.008f;                      // 2.9°
     }
     
-    bool settled1 = fabs(axis1_error) < deadband;
-    bool settled2 = fabs(axis2_error) < deadband;
+    bool settled1 = (!m1_engaged) || (fabs(axis1_error) < deadband);
+    bool settled2 = (!m2_engaged) || (fabs(axis2_error) < deadband);
     bool both_settled = settled1 && settled2;
     motorSettled[m1_id] = both_settled;
     motorSettled[m2_id] = both_settled;
@@ -354,10 +373,18 @@ bool controlDifferentialJoint(
         hold_cmd.watchdog_timeout = NaN;
         hold_cmd.accel_limit = 1.0;
         hold_cmd.stop_position = NaN;
-        motors[m1_id]->SetPosition(hold_cmd, &position_fmt);
+        if (m1_engaged) {
+            motors[m1_id]->SetPosition(hold_cmd, &position_fmt);
+        } else {
+            motors[m1_id]->MakeStop();
+        }
         
         hold_cmd.position = m2_motor_pos;
-        motors[m2_id]->SetPosition(hold_cmd, &position_fmt);
+        if (m2_engaged) {
+            motors[m2_id]->SetPosition(hold_cmd, &position_fmt);
+        } else {
+            motors[m2_id]->MakeStop();
+        }
     } else {
         // M4/M5 settle 상태 추적 리셋
         if (m1_id == 3 && m2_id == 4) {
@@ -373,7 +400,7 @@ bool controlDifferentialJoint(
         
         // Adaptive velocity limit per axis
         float adaptive_vel1, adaptive_vel2;
-        if (m1_id == 3 && m2_id == 4) {
+        if (shoulder_or_elbow_profile) {
             // Follow XBee speed input directly to avoid immediate high-speed saturation.
             adaptive_vel1 = joint_velocity;
             adaptive_vel2 = joint_velocity;
@@ -391,16 +418,20 @@ bool controlDifferentialJoint(
         float axis1_velocity = axis1_error * config.kp_velocity;
         float axis2_velocity = axis2_error * config.kp_velocity;
 
+        // Disengaged axes remain torque-off regardless of target/error.
+        if (!m1_engaged) axis1_velocity = 0.0f;
+        if (!m2_engaged) axis2_velocity = 0.0f;
+
         // Test mode: no cross-axis guard/priority logic for M45.
 
         axis1_velocity = constrain(axis1_velocity, -adaptive_vel1, adaptive_vel1);
         axis2_velocity = constrain(axis2_velocity, -adaptive_vel2, adaptive_vel2);
         
         // Minimum velocity for each axis
-        if (fabs(axis1_error) > deadband && fabs(axis1_velocity) < config.min_velocity) {
+        if (m1_engaged && fabs(axis1_error) > deadband && fabs(axis1_velocity) < config.min_velocity) {
             axis1_velocity = (axis1_error > 0) ? config.min_velocity : -config.min_velocity;
         }
-        if (fabs(axis2_error) > deadband && fabs(axis2_velocity) < config.min_velocity) {
+        if (m2_engaged && fabs(axis2_error) > deadband && fabs(axis2_velocity) < config.min_velocity) {
             axis2_velocity = (axis2_error > 0) ? config.min_velocity : -config.min_velocity;
         }
         
@@ -415,24 +446,43 @@ bool controlDifferentialJoint(
         float m2_limit = adaptive_vel2;  // M3 uses Axis2 limit
         // Direct-axis mode: keep independent per-axis limits.
         
-        // DEBUG: M2/M3 velocity calculation (every 8 cycles = ~300ms)
+        // DEBUG: M2/M3 (shoulder) detailed state (every 4 cycles = ~160ms)
         static uint16_t m2m3_debug_counter = 0;
-        if (m1_id == 1 && m2_id == 2) {  // M2/M3 shoulder
+        if (verbose_diff_debug && m1_id == 1 && m2_id == 2) {
             m2m3_debug_counter++;
-            if (m2m3_debug_counter >= 8) {
+            if (m2m3_debug_counter >= 4) {
                 m2m3_debug_counter = 0;
-                char debug_buf[140];
-                snprintf(debug_buf, sizeof(debug_buf), 
-                    "[M2/M3] AX1err:%.1f AX2err:%.1f | AX1v:%.3f AX2v:%.3f | M2v:%.3f M3v:%.3f\n",
-                    axis1_error * 360.0, axis2_error * 360.0,
+                float dbg_vscale = config.motor_uses_external_encoder_primary ? 1.0f : (1.0f / config.gear_ratio);
+                float m2_vel_cmd = m1_velocity * dbg_vscale * config.motor1_sign;
+                float m3_vel_cmd = m2_velocity * dbg_vscale * config.motor2_sign;
+                float m2_vlim = m1_limit * config.velocity_limit_scale * dbg_vscale;
+                float m3_vlim = m2_limit * config.velocity_limit_scale * dbg_vscale;
+                auto m2r = motors[1]->last_result().values;
+                auto m3r = motors[2]->last_result().values;
+                char debug_buf[240];
+                snprintf(debug_buf, sizeof(debug_buf),
+                    "[M23] tar=%.1f/%.1fdeg cur=%.1f/%.1fdeg err=%.1f/%.1fdeg | "
+                    "pos_src=%s/%s | vel_axis=%.2f/%.2f | vel_mix=%.2f/%.2f | vel_tx=%.2f/%.2f | vlim=%.2f/%.2f | "
+                    "alim=%.1f | mtq=%.1f | mode=%d/%d fault=%d/%d\n",
+                    motorTargets[1]*360.0f, motorTargets[2]*360.0f,
+                    axis1_current*360.0f, axis2_current*360.0f,
+                    axis1_error*360.0f, axis2_error*360.0f,
+                    isfinite(m1_pos_raw)?"raw":"cache",
+                    isfinite(m2_pos_raw)?"raw":"cache",
                     axis1_velocity, axis2_velocity,
-                    m1_velocity, m2_velocity);
+                    m1_velocity, m2_velocity,
+                    m2_vel_cmd, m3_vel_cmd,
+                    m2_vlim, m3_vlim,
+                    config.accel_limit * dbg_vscale,
+                    config.max_torque,
+                    (int)m2r.mode, (int)m3r.mode,
+                    (int)m2r.fault, (int)m3r.fault);
                 Serial.write(debug_buf);
             }
         }
         // DEBUG: M4/M5 (elbow) 상세 (every 4 cycles = ~160ms)
         static uint16_t m4m5_debug_counter = 0;
-        if (m1_id == 3 && m2_id == 4) {  // M4(차축)/M5(합축) elbow
+        if (verbose_diff_debug && m1_id == 3 && m2_id == 4) {  // M4(차축)/M5(합축) elbow
             m4m5_debug_counter++;
             if (m4m5_debug_counter >= 4) {
                 m4m5_debug_counter = 0;
@@ -483,7 +533,11 @@ bool controlDifferentialJoint(
         cmd1.kd_scale = config.kd_scale;
         cmd1.feedforward_torque = 0.0;
         cmd1.watchdog_timeout = NaN;
-        motors[m1_id]->SetPosition(cmd1, &position_fmt);
+        if (m1_engaged) {
+            motors[m1_id]->SetPosition(cmd1, &position_fmt);
+        } else {
+            motors[m1_id]->MakeStop();
+        }
         
         Moteus::PositionMode::Command cmd2;
         cmd2.position = NaN;
@@ -496,7 +550,11 @@ bool controlDifferentialJoint(
         cmd2.kd_scale = config.kd_scale;
         cmd2.feedforward_torque = 0.0;
         cmd2.watchdog_timeout = NaN;
-        motors[m2_id]->SetPosition(cmd2, &position_fmt);
+        if (m2_engaged) {
+            motors[m2_id]->SetPosition(cmd2, &position_fmt);
+        } else {
+            motors[m2_id]->MakeStop();
+        }
     }
     
     return both_settled;
@@ -508,6 +566,13 @@ bool controlDifferentialJoint(
 
 bool controlSingleMotor(SingleMotorConfig& config, ACAN2517FD& can_bus, bool log_this_cycle) {
     int motor_id = config.motor_id;
+
+    if (!motorEngaged[motor_id]) {
+        motors[motor_id]->MakeStop();
+        can_bus.poll();
+        motorSettled[motor_id] = false;
+        return false;
+    }
     
     // Static state variables (per motor)
     static bool initialized[14] = {false};

@@ -36,6 +36,7 @@ auto makeOpts = [](int id) {
   o.id = id;
   o.query_format.abs_position = Moteus::kFloat;  // external encoder (필수)
   o.query_format.motor_temperature = Moteus::kInt8;
+  o.query_format.temperature = Moteus::kInt8;     // FET/board temperature
   o.query_format.fault = Moteus::kInt8;
   return o;
 };
@@ -79,10 +80,9 @@ void setup() {
   initNeoKey();
   Serial.println(F("[SETUP] NeoKey OK"));
   
-  // Initialize XBee on Serial4
-  Serial.println(F("[SETUP] Initializing XBee..."));
-  initXBee();
-  Serial.println(F("[SETUP] XBee OK"));
+  // XBee wireless control disabled for USB wired control mode.
+  // Serial4 is intentionally not initialized here.
+  Serial.println(F("[SETUP] XBee disabled (USB control mode)"));
 
   // Initialize SPI bus
   Serial.println(F("[SETUP] Initializing SPI..."));
@@ -147,13 +147,16 @@ void setup() {
 }
 
 void loop() {
+  // Prioritize incoming USB control commands to reduce command latency/dropouts.
+  processSerialCommands();
+
   // Query motors and update cached values for display
   queryMotorsForDisplay();
   // Update OLED display
   updateDisplay();
   
-  // Check XBee for wireless commands
-  updateXBee();
+  // XBee wireless input parser disabled in USB control mode.
+  // updateXBee();
   
   // Update XBee continuous control
   updateXBeeControl();
@@ -161,6 +164,6 @@ void loop() {
   // Always poll CAN bus to receive pending responses
   if (bus1_ok) can_bus1.poll();
   
-  // Handle serial commands
+  // Handle serial commands again after heavy work to drain pending input quickly.
   processSerialCommands();
 }

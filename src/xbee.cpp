@@ -24,6 +24,7 @@ uint8_t xbeeRawM6 = 0;      // data[8] - M6 position
 float motorTargets[14] = {0};
 float motorVelocities[14] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
 bool motorSettled[14] = {false};
+bool motorEngaged[14] = {true, true, true, true, true, true, false, false, false, false, false, false, false, false};
 
 // M4, M5 Differential Joint - Left Elbow (Axis1, Axis2)
 float cachedM4M5_Axis1 = 0.0;
@@ -250,23 +251,7 @@ void updateXBeeControl() {
       controlDifferentialJoint(shoulder_config, can_bus1, false);  // M2/M3
     }
     
-    // M4/M5 디버그 (1초마다 - 모터 응답 상태 요약)
-    static unsigned long lastM45Debug = 0;
-    if (millis() - lastM45Debug > 1000) {
-      lastM45Debug = millis();
-      auto m4v = motors[3]->last_result().values;
-      auto m5v = motors[4]->last_result().values;
-      char dbuf[200];
-      snprintf(dbuf, sizeof(dbuf),
-          "[M45-STATE] M4: mode=%d fault=%d abs=%.4f vel=%.3f | M5: mode=%d fault=%d abs=%.4f vel=%.3f\n"
-          "[M45-STATE] targets: M4=%.3f(%.1f°) M5=%.3f(%.1f°) speed=%.2f raw=%u\n",
-          (int)m4v.mode, (int)m4v.fault, m4v.abs_position, m4v.velocity,
-          (int)m5v.mode, (int)m5v.fault, m5v.abs_position, m5v.velocity,
-          motorTargets[3], motorTargets[3]*360.0f,
-          motorTargets[4], motorTargets[4]*360.0f,
-          motorVelocities[3], (unsigned)xbeeRawElbowVel);
-      Serial.write(dbuf);
-    }
+    // USB control mode: keep this path quiet to avoid serial saturation.
     // M4/M5 fault 상태 체크 후 제어
     bool f3_ok = checkAndClearMotorFault(3, can_bus1);
     bool f4_ok = checkAndClearMotorFault(4, can_bus1);
