@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 import threading
 import time
+import math
+import sys
+import importlib
+import os
+import urllib.request
 from collections import deque
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -10,6 +15,21 @@ import serial.tools.list_ports
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+
+_cv2_import_error = None
+_mp_import_error = None
+
+try:
+    import cv2
+except Exception as exc:
+    cv2 = None
+    _cv2_import_error = exc
+
+try:
+    import mediapipe as mp
+except Exception as exc:
+    mp = None
+    _mp_import_error = exc
 
 
 MOTOR_COLORS = {
@@ -148,6 +168,43 @@ class GF3UsbControlGui:
         self.timeline_drag_from_idx = None
         self.timeline_drag_target_idx = None
 
+        self.camera_window = None
+        self.camera_status_var = tk.StringVar(value="Camera: idle")
+        self.camera_debug_var = tk.StringVar(value="Camera debug: not started")
+        self.camera_apply_var = tk.BooleanVar(value=True)
+        self.camera_mirror_var = tk.BooleanVar(value=True)
+        self.camera_overlay_var = tk.BooleanVar(value=True)
+        self.camera_smoothing_var = tk.DoubleVar(value=0.35)
+        self.camera_running = False
+        self.camera_thread = None
+        self.camera_apply_enabled = True
+        self.camera_mirror_enabled = True
+        self.camera_overlay_enabled = True
+        self.camera_smoothing = 0.35
+        self.camera_filtered_angles = None
+        self.camera_wrist_history = deque(maxlen=5)
+        self.camera_map_vars = {
+            "m1_min": tk.DoubleVar(value=-90.0),
+            "m1_max": tk.DoubleVar(value=90.0),
+            "sh_x_min": tk.DoubleVar(value=-60.0),
+            "sh_x_max": tk.DoubleVar(value=60.0),
+            "sh_y_min": tk.DoubleVar(value=-90.0),
+            "sh_y_max": tk.DoubleVar(value=90.0),
+            "el_x_min": tk.DoubleVar(value=-60.0),
+            "el_x_max": tk.DoubleVar(value=60.0),
+            "el_y_min": tk.DoubleVar(value=0.0),
+            "el_y_max": tk.DoubleVar(value=100.0),
+            "m6_min": tk.DoubleVar(value=-90.0),
+            "m6_max": tk.DoubleVar(value=90.0),
+            "sh_z_offset": tk.DoubleVar(value=-80.0),
+            "sh_y_in_min": tk.DoubleVar(value=10.0),
+            "sh_y_in_max": tk.DoubleVar(value=90.0),
+            "wrist_gain": tk.DoubleVar(value=1.6),
+            "el_x_scale": tk.DoubleVar(value=70.0),
+            "sh_x_deadband": tk.DoubleVar(value=4.0),
+            "sh_x_tanh_scale": tk.DoubleVar(value=35.0),
+        }
+
         self._build_ui()
         self._refresh_ports()
 
@@ -240,7 +297,7 @@ class GF3UsbControlGui:
         row_defs = [
             ("M1", "Z", "m1", "m1_pos_deg", -90.0, 90.0, "m1_vel", 0.1, 7.5),
             ("M2", "Shoulder X", "sh_x", "sh_x_deg", -60.0, 60.0, "sh_vel", 0.1, 5.0),
-            ("M3", "Shoulder Y", "sh_y", "sh_y_deg", -60.0, 60.0, "sh_vel", 0.1, 5.0),
+            ("M3", "Shoulder Y", "sh_y", "sh_y_deg", -90.0, 90.0, "sh_vel", 0.1, 5.0),
             ("M4", "Elbow X", "el_x", "el_x_deg", -60.0, 60.0, "el_vel", 0.32, 960.0),
             ("M5", "Elbow Y", "el_y", "el_y_deg", 0.0, 100.0, "el_vel", 0.32, 960.0),
             ("M6", "Wrist", "m6", "m6_pos_deg", -90.0, 90.0, "m6_vel", 0.1, 5.0),
@@ -292,6 +349,7 @@ class GF3UsbControlGui:
         ttk.Button(btns, text="USB Stop", command=self._usb_stop).pack(side=tk.LEFT, padx=4)
         ttk.Button(btns, text="USB Ping", command=lambda: self._send_line("USBPING")).pack(side=tk.LEFT, padx=4)
         ttk.Button(btns, text="Timeline Editor", command=self._open_timeline_editor).pack(side=tk.LEFT, padx=10)
+        ttk.Button(btns, text="Camera Arm Tracker", command=self._open_camera_tracker).pack(side=tk.LEFT, padx=4)
         ttk.Label(btns, textvariable=self.timeline_status_var, foreground="#1d3557").pack(side=tk.LEFT, padx=8)
 
     def _build_graphs(self, parent: ttk.Frame) -> None:
@@ -862,6 +920,755 @@ class GF3UsbControlGui:
         self._set_timeline_scrub_time(t)
         self.timeline_status_var.set(f"Timeline: playing t={t:.2f}/{t_end:.2f}s")
 
+    def _open_camera_tracker(self) -> None:
+        global cv2, mp, _cv2_import_error, _mp_import_error
+
+        # Re-try imports at click time so users can install deps without restarting the app.
+        if cv2 is None:
+            try:
+                cv2 = importlib.import_module("cv2")
+                _cv2_import_error = None
+            except Exception as exc:
+                _cv2_import_error = exc
+
+        if mp is None:
+            try:
+                mp = importlib.import_module("mediapipe")
+                _mp_import_error = None
+            except Exception as exc:
+                _mp_import_error = exc
+
+        if cv2 is None or mp is None:
+            details = []
+            details.append(f"Python: {sys.executable}")
+            if _cv2_import_error is not None:
+                details.append(f"cv2 import error: {_cv2_import_error}")
+            if _mp_import_error is not None:
+                details.append(f"mediapipe import error: {_mp_import_error}")
+
+            messagebox.showerror(
+                "Camera Dependency Missing",
+                "Install dependencies first:\n\n"
+                "pip install opencv-python mediapipe\n\n"
+                + "\n".join(details),
+            )
+            return
+
+        if self.camera_window is not None and self.camera_window.winfo_exists():
+            self.camera_window.deiconify()
+            self.camera_window.lift()
+            self.camera_window.focus_force()
+            return
+
+        self.camera_window = tk.Toplevel(self.root)
+        self.camera_window.title("GF3 Camera Arm Tracker")
+        self.camera_window.geometry("900x560")
+
+        container = ttk.Frame(self.camera_window, padding=8)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        row1 = ttk.Frame(container)
+        row1.pack(fill=tk.X)
+        ttk.Button(row1, text="Start Camera", command=self._start_camera_tracker).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row1, text="Stop Camera", command=self._stop_camera_tracker).pack(side=tk.LEFT, padx=4)
+        ttk.Checkbutton(
+            row1,
+            text="Apply To Robot",
+            variable=self.camera_apply_var,
+            command=self._on_camera_apply_toggled,
+        ).pack(side=tk.LEFT, padx=8)
+        ttk.Checkbutton(
+            row1,
+            text="Mirror",
+            variable=self.camera_mirror_var,
+            command=self._on_camera_mirror_toggled,
+        ).pack(side=tk.LEFT, padx=8)
+        ttk.Checkbutton(
+            row1,
+            text="Debug Overlay",
+            variable=self.camera_overlay_var,
+            command=self._on_camera_overlay_toggled,
+        ).pack(side=tk.LEFT, padx=8)
+
+        row2 = ttk.Frame(container)
+        row2.pack(fill=tk.X, pady=(10, 0))
+        ttk.Label(row2, text="Smoothing").pack(side=tk.LEFT)
+        tk.Scale(
+            row2,
+            variable=self.camera_smoothing_var,
+            from_=0.0,
+            to=0.95,
+            resolution=0.01,
+            orient=tk.HORIZONTAL,
+            length=240,
+            command=self._on_camera_smoothing_changed,
+        ).pack(side=tk.LEFT, padx=8)
+
+        row3 = ttk.Frame(container)
+        row3.pack(fill=tk.X, pady=(10, 0))
+        ttk.Label(row3, textvariable=self.camera_status_var, foreground="#1d3557").pack(side=tk.LEFT)
+
+        map_box = ttk.LabelFrame(container, text="Camera Mapping Ranges", padding=8)
+        map_box.pack(fill=tk.X, pady=(10, 0))
+
+        ttk.Label(map_box, text="Axis").grid(row=0, column=0, sticky="w", padx=4)
+        ttk.Label(map_box, text="Min").grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(map_box, text="Max").grid(row=0, column=2, sticky="w", padx=4)
+
+        axis_rows = [
+            ("M1", "m1_min", "m1_max"),
+            ("Shoulder X", "sh_x_min", "sh_x_max"),
+            ("Shoulder Y", "sh_y_min", "sh_y_max"),
+            ("Elbow X", "el_x_min", "el_x_max"),
+            ("Elbow Y", "el_y_min", "el_y_max"),
+            ("M6", "m6_min", "m6_max"),
+        ]
+        for r, (label, min_key, max_key) in enumerate(axis_rows, start=1):
+            ttk.Label(map_box, text=label).grid(row=r, column=0, sticky="w", padx=4, pady=2)
+            ttk.Entry(map_box, textvariable=self.camera_map_vars[min_key], width=8).grid(row=r, column=1, sticky="w", padx=4, pady=2)
+            ttk.Entry(map_box, textvariable=self.camera_map_vars[max_key], width=8).grid(row=r, column=2, sticky="w", padx=4, pady=2)
+
+        ttk.Label(map_box, text="Sh Z Offset").grid(row=1, column=3, sticky="w", padx=(16, 4), pady=2)
+        ttk.Entry(map_box, textvariable=self.camera_map_vars["sh_z_offset"], width=8).grid(row=1, column=4, sticky="w", padx=4, pady=2)
+
+        ttk.Label(map_box, text="Sh Y In Min").grid(row=2, column=3, sticky="w", padx=(16, 4), pady=2)
+        ttk.Entry(map_box, textvariable=self.camera_map_vars["sh_y_in_min"], width=8).grid(row=2, column=4, sticky="w", padx=4, pady=2)
+
+        ttk.Label(map_box, text="Sh Y In Max").grid(row=3, column=3, sticky="w", padx=(16, 4), pady=2)
+        ttk.Entry(map_box, textvariable=self.camera_map_vars["sh_y_in_max"], width=8).grid(row=3, column=4, sticky="w", padx=4, pady=2)
+
+        ttk.Label(map_box, text="Wrist Gain").grid(row=4, column=3, sticky="w", padx=(16, 4), pady=2)
+        ttk.Entry(map_box, textvariable=self.camera_map_vars["wrist_gain"], width=8).grid(row=4, column=4, sticky="w", padx=4, pady=2)
+
+        ttk.Label(map_box, text="EL_X Scale").grid(row=5, column=3, sticky="w", padx=(16, 4), pady=2)
+        ttk.Entry(map_box, textvariable=self.camera_map_vars["el_x_scale"], width=8).grid(row=5, column=4, sticky="w", padx=4, pady=2)
+
+        ttk.Label(map_box, text="SH_X Deadband").grid(row=6, column=3, sticky="w", padx=(16, 4), pady=2)
+        ttk.Entry(map_box, textvariable=self.camera_map_vars["sh_x_deadband"], width=8).grid(row=6, column=4, sticky="w", padx=4, pady=2)
+
+        ttk.Label(map_box, text="SH_X Scale").grid(row=7, column=3, sticky="w", padx=(16, 4), pady=2)
+        ttk.Entry(map_box, textvariable=self.camera_map_vars["sh_x_tanh_scale"], width=8).grid(row=7, column=4, sticky="w", padx=4, pady=2)
+
+        row4 = ttk.Frame(container)
+        row4.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        debug_box = tk.Text(row4, height=7, width=72)
+        debug_box.pack(fill=tk.BOTH, expand=True)
+        debug_box.insert("1.0", self.camera_debug_var.get())
+        debug_box.configure(state=tk.DISABLED)
+        self.camera_debug_text = debug_box
+
+        self.camera_window.protocol("WM_DELETE_WINDOW", self._close_camera_tracker_window)
+        self.camera_status_var.set("Camera: ready")
+
+    def _close_camera_tracker_window(self) -> None:
+        self._stop_camera_tracker()
+        if self.camera_window is not None and self.camera_window.winfo_exists():
+            self.camera_window.destroy()
+        self.camera_window = None
+
+    def _on_camera_apply_toggled(self) -> None:
+        self.camera_apply_enabled = bool(self.camera_apply_var.get())
+
+    def _on_camera_mirror_toggled(self) -> None:
+        self.camera_mirror_enabled = bool(self.camera_mirror_var.get())
+
+    def _on_camera_overlay_toggled(self) -> None:
+        self.camera_overlay_enabled = bool(self.camera_overlay_var.get())
+
+    def _on_camera_smoothing_changed(self, _value: str = "") -> None:
+        self.camera_smoothing = max(0.0, min(0.95, float(self.camera_smoothing_var.get())))
+
+    def _start_camera_tracker(self) -> None:
+        if self.camera_running:
+            return
+        self.camera_apply_enabled = bool(self.camera_apply_var.get())
+        self.camera_mirror_enabled = bool(self.camera_mirror_var.get())
+        self.camera_overlay_enabled = bool(self.camera_overlay_var.get())
+        self.camera_smoothing = max(0.0, min(0.95, float(self.camera_smoothing_var.get())))
+        self.camera_filtered_angles = None
+        self.camera_wrist_history.clear()
+        self.camera_running = True
+        self.camera_thread = threading.Thread(target=self._camera_loop, daemon=True)
+        self.camera_thread.start()
+        self.camera_status_var.set("Camera: starting...")
+
+    def _stop_camera_tracker(self) -> None:
+        self.camera_running = False
+        self.camera_status_var.set("Camera: stopped")
+
+    def _set_camera_debug_text(self, text: str) -> None:
+        self.camera_debug_var.set(text)
+        if self.camera_window is None or not self.camera_window.winfo_exists():
+            return
+        if not hasattr(self, "camera_debug_text") or self.camera_debug_text is None:
+            return
+        self.camera_debug_text.configure(state=tk.NORMAL)
+        self.camera_debug_text.delete("1.0", tk.END)
+        self.camera_debug_text.insert("1.0", text)
+        self.camera_debug_text.configure(state=tk.DISABLED)
+
+    def _map_value(self, value: float, in_min: float, in_max: float, out_min: float, out_max: float) -> float:
+        if abs(in_max - in_min) < 1e-6:
+            return 0.5 * (out_min + out_max)
+        t = (value - in_min) / (in_max - in_min)
+        return out_min + t * (out_max - out_min)
+
+    def _get_map_var(self, key: str, fallback: float) -> float:
+        try:
+            return float(self.camera_map_vars[key].get())
+        except Exception:
+            return float(fallback)
+
+    def _ordered_range(self, min_key: str, max_key: str, min_fallback: float, max_fallback: float):
+        lo = self._get_map_var(min_key, min_fallback)
+        hi = self._get_map_var(max_key, max_fallback)
+        if lo <= hi:
+            return lo, hi
+        return hi, lo
+
+    def _map_camera_angles(self, angles: dict) -> dict:
+        # Wrist gain tuned for usable travel without instant saturation.
+        wrist_gain = self._get_map_var("wrist_gain", 1.6)
+        m6_from_wrist_flex = angles["wrist_flex"] * wrist_gain
+        shoulder_z_offset_deg = self._get_map_var("sh_z_offset", -80.0)
+
+        m1_min, m1_max = self._ordered_range("m1_min", "m1_max", -90.0, 90.0)
+        sh_x_min, sh_x_max = self._ordered_range("sh_x_min", "sh_x_max", -60.0, 60.0)
+        sh_y_min, sh_y_max = self._ordered_range("sh_y_min", "sh_y_max", -90.0, 90.0)
+        el_x_min, el_x_max = self._ordered_range("el_x_min", "el_x_max", -60.0, 60.0)
+        el_y_min, el_y_max = self._ordered_range("el_y_min", "el_y_max", 0.0, 100.0)
+        m6_min, m6_max = self._ordered_range("m6_min", "m6_max", -90.0, 90.0)
+
+        sh_y_in_min = self._get_map_var("sh_y_in_min", 10.0)
+        sh_y_in_max = self._get_map_var("sh_y_in_max", 90.0)
+        el_x_scale = max(1.0, abs(self._get_map_var("el_x_scale", 70.0)))
+        sh_x_deadband = max(0.0, abs(self._get_map_var("sh_x_deadband", 4.0)))
+        sh_x_tanh_scale = max(1.0, abs(self._get_map_var("sh_x_tanh_scale", 35.0)))
+
+        # Remap shoulder_pitch from configurable input range to Shoulder-Y output range.
+        sh_y_from_pitch = self._map_value(float(angles["shoulder_pitch"]), sh_y_in_min, sh_y_in_max, sh_y_min, sh_y_max)
+
+        # Elbow mappings:
+        # - el_x <- wrist rotation around lower-arm axis (mapped to -60..60)
+        # - el_y <- angle between upper arm and lower arm (mapped to 0..100)
+        # Soft-saturating map keeps center sensitivity while avoiding hard pinning.
+        el_x_center = 0.5 * (el_x_min + el_x_max)
+        el_x_half = 0.5 * (el_x_max - el_x_min)
+        elbow_x_from_wrist_axis = el_x_center + el_x_half * math.tanh(float(angles["wrist_axis_roll"]) / el_x_scale)
+        elbow_y_from_flex = self._map_value(float(angles["elbow_flex"]), 0.0, 180.0, el_y_min, el_y_max)
+
+        # Shoulder X mapping:
+        # 1) confidence weighting by elbow bend (less reliable when arm is straight),
+        # 2) deadband to suppress jitter around neutral,
+        # 3) tanh soft saturation for smooth limits near +/-60.
+        sh_x_raw = float(angles["shoulder_x_axial"])
+        elbow_flex_deg = float(angles["elbow_flex"])
+        sh_x_conf = max(0.0, min(1.0, math.sin(math.radians(elbow_flex_deg))))
+        sh_x_weighted = sh_x_raw * sh_x_conf
+        if abs(sh_x_weighted) < sh_x_deadband:
+            sh_x_db = 0.0
+        else:
+            sh_x_db = math.copysign(abs(sh_x_weighted) - sh_x_deadband, sh_x_weighted)
+        sh_x_center = 0.5 * (sh_x_min + sh_x_max)
+        sh_x_half = 0.5 * (sh_x_max - sh_x_min)
+        sh_x_mapped = sh_x_center + sh_x_half * math.tanh(sh_x_db / sh_x_tanh_scale)
+
+        return {
+            "m1": self._clamp(angles["shoulder_z_axial"] + shoulder_z_offset_deg, m1_min, m1_max),
+            "sh_x": self._clamp(sh_x_mapped, sh_x_min, sh_x_max),
+            "sh_y": self._clamp(sh_y_from_pitch, sh_y_min, sh_y_max),
+            "el_x": self._clamp(elbow_x_from_wrist_axis, el_x_min, el_x_max),
+            "el_y": self._clamp(elbow_y_from_flex, el_y_min, el_y_max),
+            "m6": self._clamp(m6_from_wrist_flex, m6_min, m6_max),
+        }
+
+    def _update_camera_debug_ui(self, raw_angles: dict, smooth_angles: dict, mapped: dict) -> None:
+        txt = (
+            "Raw angles (deg)\n"
+            f"  sh_z_axial={raw_angles['shoulder_z_axial']:+6.1f}  sh_x_axial={raw_angles['shoulder_x_axial']:+6.1f}  pitch={raw_angles['shoulder_pitch']:+6.1f}  "
+            f"elbow={raw_angles['elbow_flex']:6.1f}  wrist={raw_angles['wrist_flex']:6.1f}  "
+            f"w_axis={raw_angles['wrist_axis_roll']:+6.1f}  roll={raw_angles['forearm_roll']:+6.1f}\n"
+            "Smoothed angles (deg)\n"
+            f"  sh_z_axial={smooth_angles['shoulder_z_axial']:+6.1f}  sh_x_axial={smooth_angles['shoulder_x_axial']:+6.1f}  pitch={smooth_angles['shoulder_pitch']:+6.1f}  "
+            f"elbow={smooth_angles['elbow_flex']:6.1f}  wrist={smooth_angles['wrist_flex']:6.1f}  "
+            f"w_axis={smooth_angles['wrist_axis_roll']:+6.1f}  roll={smooth_angles['forearm_roll']:+6.1f}\n"
+            "Mapped control outputs\n"
+            f"  m1={mapped['m1']:+6.1f}  sh_x={mapped['sh_x']:+6.1f}  sh_y={mapped['sh_y']:+6.1f}  "
+            f"el_x={mapped['el_x']:+6.1f}  el_y={mapped['el_y']:6.1f}  m6={mapped['m6']:+6.1f}\n"
+            f"  smoothing={self.camera_smoothing:.2f}  apply_to_robot={'ON' if self.camera_apply_enabled else 'OFF'}"
+        )
+        self._set_camera_debug_text(txt)
+
+    def _vec_sub(self, a, b):
+        return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+    def _vec_norm(self, v):
+        n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if n < 1e-9:
+            return (0.0, 0.0, 0.0), 0.0
+        return (v[0] / n, v[1] / n, v[2] / n), n
+
+    def _angle_between(self, a, b):
+        na, la = self._vec_norm(a)
+        nb, lb = self._vec_norm(b)
+        if la < 1e-9 or lb < 1e-9:
+            return 0.0
+        dot = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]
+        dot = min(1.0, max(-1.0, dot))
+        return math.degrees(math.acos(dot))
+
+    def _angle_between_2d(self, a, b):
+        ax, ay = a
+        bx, by = b
+        la = math.hypot(ax, ay)
+        lb = math.hypot(bx, by)
+        if la < 1e-9 or lb < 1e-9:
+            return 0.0
+        dot = (ax * bx + ay * by) / (la * lb)
+        dot = min(1.0, max(-1.0, dot))
+        return math.degrees(math.acos(dot))
+
+    def _signed_angle_2d(self, a, b):
+        ax, ay = a
+        bx, by = b
+        la = math.hypot(ax, ay)
+        lb = math.hypot(bx, by)
+        if la < 1e-9 or lb < 1e-9:
+            return 0.0
+        cross = ax * by - ay * bx
+        dot = ax * bx + ay * by
+        return math.degrees(math.atan2(cross, dot))
+
+    def _vec_dot(self, a, b):
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    def _vec_cross(self, a, b):
+        return (
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        )
+
+    def _vec_project_plane(self, v, normal):
+        nn, ln = self._vec_norm(normal)
+        if ln < 1e-9:
+            return (0.0, 0.0, 0.0)
+        d = self._vec_dot(v, nn)
+        return (v[0] - d * nn[0], v[1] - d * nn[1], v[2] - d * nn[2])
+
+    def _best_reference_perp_axis(self, axis):
+        # Pick a stable reference vector not parallel to axis.
+        candidates = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        best = (1.0, 0.0, 0.0)
+        best_len = -1.0
+        for c in candidates:
+            p = self._vec_project_plane(c, axis)
+            _, plen = self._vec_norm(p)
+            if plen > best_len:
+                best_len = plen
+                best = p
+        return best
+
+    def _signed_angle_around_axis(self, ref_v, cur_v, axis):
+        a_n, a_len = self._vec_norm(axis)
+        r = self._vec_project_plane(ref_v, a_n)
+        c = self._vec_project_plane(cur_v, a_n)
+        r_n, r_len = self._vec_norm(r)
+        c_n, c_len = self._vec_norm(c)
+        if a_len < 1e-9 or r_len < 1e-9 or c_len < 1e-9:
+            return 0.0
+        dot = self._vec_dot(r_n, c_n)
+        dot = min(1.0, max(-1.0, dot))
+        ang = math.degrees(math.acos(dot))
+        cross_rc = self._vec_cross(r_n, c_n)
+        sign = 1.0 if self._vec_dot(cross_rc, a_n) >= 0.0 else -1.0
+        return ang * sign
+
+    def _pitch_from_yz(self, v) -> float:
+        # Signed pitch in camera Y-Z plane. Useful for wrist forward/back bend.
+        return math.degrees(math.atan2(v[2], -v[1] + 1e-9))
+
+    def _normalize_angle_deg(self, deg: float) -> float:
+        while deg > 180.0:
+            deg -= 360.0
+        while deg < -180.0:
+            deg += 360.0
+        return deg
+
+    def _fold_to_pm90(self, deg: float) -> float:
+        deg = self._normalize_angle_deg(deg)
+        if deg > 90.0:
+            deg -= 180.0
+        elif deg < -90.0:
+            deg += 180.0
+        return deg
+
+    def _median(self, values):
+        if not values:
+            return 0.0
+        s = sorted(values)
+        n = len(s)
+        mid = n // 2
+        if (n % 2) == 1:
+            return float(s[mid])
+        return 0.5 * (s[mid - 1] + s[mid])
+
+    def _clamp(self, v: float, lo: float, hi: float) -> float:
+        return lo if v < lo else hi if v > hi else v
+
+    def _landmark_xy(self, landmarks, idx: int):
+        lm = landmarks[idx]
+        return float(lm.x), float(lm.y)
+
+    def _draw_arm_debug_overlay(self, frame, landmarks, angles: dict, mapped: dict) -> None:
+        h, w = frame.shape[:2]
+
+        def to_px(x: float, y: float):
+            return int(self._clamp(x, 0.0, 1.0) * (w - 1)), int(self._clamp(y, 0.0, 1.0) * (h - 1))
+
+        rs = self._landmark_xy(landmarks, 12)
+        re = self._landmark_xy(landmarks, 14)
+        rw = self._landmark_xy(landmarks, 16)
+        rp = self._landmark_xy(landmarks, 18)
+        ri = self._landmark_xy(landmarks, 20)
+        rt = self._landmark_xy(landmarks, 22)
+        tip = ri
+
+        p_sh = to_px(rs[0], rs[1])
+        p_el = to_px(re[0], re[1])
+        p_wr = to_px(rw[0], rw[1])
+        p_pk = to_px(rp[0], rp[1])
+        p_ix = to_px(ri[0], ri[1])
+        p_th = to_px(rt[0], rt[1])
+        p_tip = to_px(tip[0], tip[1])
+
+        cv2.line(frame, p_sh, p_el, (0, 255, 255), 2)
+        cv2.line(frame, p_el, p_wr, (0, 200, 255), 2)
+        cv2.line(frame, p_wr, p_tip, (255, 120, 0), 2)
+        cv2.line(frame, p_wr, p_ix, (200, 120, 0), 1)
+        cv2.line(frame, p_wr, p_pk, (200, 120, 0), 1)
+        cv2.line(frame, p_wr, p_th, (200, 120, 0), 1)
+        cv2.circle(frame, p_sh, 6, (0, 255, 0), -1)
+        cv2.circle(frame, p_el, 6, (255, 170, 0), -1)
+        cv2.circle(frame, p_wr, 6, (255, 80, 80), -1)
+        cv2.circle(frame, p_ix, 4, (180, 140, 30), -1)
+        cv2.circle(frame, p_pk, 4, (180, 140, 30), -1)
+        cv2.circle(frame, p_th, 4, (180, 140, 30), -1)
+        cv2.circle(frame, p_tip, 5, (255, 120, 0), -1)
+
+        cv2.putText(frame, "R-Shoulder", (p_sh[0] + 8, p_sh[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (20, 220, 20), 1)
+        cv2.putText(frame, "R-Elbow", (p_el[0] + 8, p_el[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 180, 0), 1)
+        cv2.putText(frame, "R-Wrist", (p_wr[0] + 8, p_wr[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 80, 80), 1)
+        cv2.putText(frame, "R-Tip", (p_tip[0] + 8, p_tip[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 120, 0), 1)
+
+        y0 = 22
+        dy = 18
+        lines = [
+            f"sh_z_axial={angles['shoulder_z_axial']:+.1f} sh_x_axial={angles['shoulder_x_axial']:+.1f}",
+            f"elbow={angles['elbow_flex']:.1f} wrist={angles['wrist_flex']:.1f} w_axis={angles['wrist_axis_roll']:+.1f}",
+            f"map m1={mapped['m1']:+.1f} shx={mapped['sh_x']:+.1f} shy={mapped['sh_y']:+.1f} elx={mapped['el_x']:+.1f} ely={mapped['el_y']:.1f} m6={mapped['m6']:+.1f}",
+        ]
+        for i, line in enumerate(lines):
+            y = y0 + i * dy
+            cv2.putText(frame, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (245, 245, 245), 2)
+            cv2.putText(frame, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (30, 30, 30), 1)
+
+    def _compute_right_arm_angles(self, landmarks):
+        # BlazePose landmark indices are stable across solutions/tasks APIs.
+        rs = landmarks[12]  # RIGHT_SHOULDER
+        rh = landmarks[24]  # RIGHT_HIP
+        re = landmarks[14]  # RIGHT_ELBOW
+        rw = landmarks[16]  # RIGHT_WRIST
+        rp = landmarks[18]  # RIGHT_PINKY
+        ri = landmarks[20]  # RIGHT_INDEX
+        rt = landmarks[22]  # RIGHT_THUMB
+
+        shoulder = (rs.x, rs.y, rs.z)
+        hip = (rh.x, rh.y, rh.z)
+        elbow = (re.x, re.y, re.z)
+        wrist = (rw.x, rw.y, rw.z)
+        hand_tip = (ri.x, ri.y, ri.z)
+        hand_side = (ri.x - rp.x, ri.y - rp.y, ri.z - rp.z)
+        hand_index_vec = (ri.x - rw.x, ri.y - rw.y, ri.z - rw.z)
+        hand_pinky_vec = (rp.x - rw.x, rp.y - rw.y, rp.z - rw.z)
+
+        torso = self._vec_sub(hip, shoulder)
+        upper = self._vec_sub(elbow, shoulder)
+        fore = self._vec_sub(wrist, elbow)
+        hand_tip_vec = self._vec_sub(hand_tip, wrist)
+
+        # 2D elbow angle (image plane) to match yellow/orange overlay segment angle exactly.
+        upper_2d_from_elbow = (rs.x - re.x, rs.y - re.y)
+        fore_2d_from_elbow = (rw.x - re.x, rw.y - re.y)
+        elbow_flex_2d = self._angle_between_2d(upper_2d_from_elbow, fore_2d_from_elbow)
+
+        shoulder_yaw = math.degrees(math.atan2(upper[0], -upper[1] + 1e-9))
+        # Shoulder Y is defined as the angle between torso and upper arm.
+        shoulder_pitch = self._angle_between(torso, upper)
+        # Shoulder Z is defined as upper-arm rotation around torso axis.
+        torso_ref = self._best_reference_perp_axis(torso)
+        shoulder_z_axial = self._signed_angle_around_axis(torso_ref, upper, torso)
+        shoulder_z_axial = self._clamp(self._normalize_angle_deg(shoulder_z_axial), -90.0, 90.0)
+        # Shoulder X: lower-arm rotation around upper-arm axis.
+        # Use a stable reference perpendicular to the upper-arm axis to avoid
+        # degeneracy when torso and upper-arm become nearly parallel.
+        shoulder_x_ref = self._best_reference_perp_axis(upper)
+        shoulder_x_axial = self._signed_angle_around_axis(shoulder_x_ref, fore, upper)
+        shoulder_x_axial = self._clamp(self._normalize_angle_deg(shoulder_x_axial), -90.0, 90.0)
+        elbow_flex = elbow_flex_2d
+        # 2D wrist angle (image plane) to match overlay segments exactly.
+        # Use distal forearm direction (Elbow->Wrist), so straight pose is near 0 deg
+        # instead of flipping around +/-180.
+        fore_2d_from_wrist = (rw.x - re.x, rw.y - re.y)
+        tip_2d_from_wrist = (ri.x - rw.x, ri.y - rw.y)
+        wrist_flex = self._signed_angle_2d(fore_2d_from_wrist, tip_2d_from_wrist)
+
+        # Wrist rotation around lower-arm axis (pronation/supination proxy).
+        # Use camera-fixed reference projected to forearm normal plane so this is
+        # absolute (no start-time zeroing) while still rotating about the orange axis.
+        camera_up = (0.0, -1.0, 0.0)
+        camera_right = (1.0, 0.0, 0.0)
+        wrist_axis_ref = self._vec_project_plane(camera_up, fore)
+        _, wrist_axis_ref_len = self._vec_norm(wrist_axis_ref)
+        if wrist_axis_ref_len < 1e-6:
+            wrist_axis_ref = self._vec_project_plane(camera_right, fore)
+            _, wrist_axis_ref_len = self._vec_norm(wrist_axis_ref)
+            if wrist_axis_ref_len < 1e-6:
+                wrist_axis_ref = self._best_reference_perp_axis(fore)
+        # Use palm normal (index x pinky) for pronation/supination; this tracks
+        # palm up/down more reliably than side vector alone.
+        hand_normal = self._vec_cross(hand_index_vec, hand_pinky_vec)
+        hand_norm_proj = self._vec_project_plane(hand_normal, fore)
+        hand_side_proj = self._vec_project_plane(hand_side, fore)
+        _, hand_norm_len = self._vec_norm(hand_norm_proj)
+        _, hand_side_len = self._vec_norm(hand_side_proj)
+
+        # Pick the in-plane hand vector with stronger geometric support.
+        if hand_norm_len >= hand_side_len and hand_norm_len > 1e-6:
+            hand_rot_vec = hand_norm_proj
+        elif hand_side_len > 1e-6:
+            hand_rot_vec = hand_side_proj
+        else:
+            hand_rot_vec = hand_side
+
+        wrist_axis_roll = self._signed_angle_around_axis(wrist_axis_ref, hand_rot_vec, fore)
+        wrist_axis_roll = self._normalize_angle_deg(wrist_axis_roll)
+
+        forearm_roll = math.degrees(math.atan2(fore[1], fore[0] + 1e-9))
+
+        return {
+            "shoulder_yaw": shoulder_yaw,
+            "shoulder_pitch": shoulder_pitch,
+            "shoulder_z_axial": shoulder_z_axial,
+            "shoulder_x_axial": shoulder_x_axial,
+            "elbow_flex": elbow_flex,
+            "wrist_flex": wrist_flex,
+            "wrist_axis_roll": wrist_axis_roll,
+            "forearm_roll": forearm_roll,
+        }
+
+    def _smooth_camera_angles(self, angles: dict) -> dict:
+        # Wrist landmarks are noisier than shoulder/elbow; median prefilter helps suppress spikes.
+        wrist_raw = float(angles.get("wrist_flex", 0.0))
+        self.camera_wrist_history.append(wrist_raw)
+        angles = dict(angles)
+        angles["wrist_flex"] = self._median(self.camera_wrist_history)
+
+        if self.camera_filtered_angles is None:
+            self.camera_filtered_angles = dict(angles)
+            return dict(angles)
+
+        def smooth_signed(prev: float, cur: float, alpha: float) -> float:
+            d = self._normalize_angle_deg(cur - prev)
+            return self._normalize_angle_deg(prev + d * (1.0 - alpha))
+
+        def smooth_signed_adaptive(prev: float, cur: float, alpha_base: float, fast_threshold: float) -> float:
+            d = self._normalize_angle_deg(cur - prev)
+            ad = abs(d)
+            if ad >= fast_threshold:
+                # Big motion: respond quickly.
+                alpha = max(0.20, alpha_base - 0.45)
+            elif ad <= 0.8:
+                # Tiny motion: heavily damp jitter.
+                alpha = min(0.985, alpha_base + 0.08)
+            else:
+                # Blend between jitter damping and responsiveness.
+                t = (ad - 0.8) / max(1e-6, (fast_threshold - 0.8))
+                slow_alpha = min(0.985, alpha_base + 0.08)
+                fast_alpha = max(0.20, alpha_base - 0.45)
+                alpha = slow_alpha * (1.0 - t) + fast_alpha * t
+            return self._normalize_angle_deg(prev + d * (1.0 - alpha))
+
+        a = self.camera_smoothing
+        out = {}
+        for key, val in angles.items():
+            prev = self.camera_filtered_angles.get(key, val)
+            if key == "wrist_flex":
+                # Adaptive wrist smoothing: stable at rest, responsive in motion.
+                wrist_alpha_base = min(0.95, max(0.55, a))
+                out[key] = smooth_signed_adaptive(prev, float(val), wrist_alpha_base, fast_threshold=10.0)
+            elif key in ("shoulder_yaw", "shoulder_z_axial", "shoulder_x_axial", "wrist_axis_roll", "forearm_roll"):
+                out[key] = smooth_signed(prev, float(val), a)
+            else:
+                out[key] = prev * a + float(val) * (1.0 - a)
+        self.camera_filtered_angles = dict(out)
+        return out
+
+    def _apply_camera_angles(self, angles: dict) -> None:
+        if self.timeline_playing:
+            return
+
+        mapped = self._map_camera_angles(angles)
+
+        self.slider_vars["m1_pos_deg"].set(mapped["m1"])
+        self.slider_vars["sh_x_deg"].set(mapped["sh_x"])
+        self.slider_vars["sh_y_deg"].set(mapped["sh_y"])
+        self.slider_vars["el_x_deg"].set(mapped["el_x"])
+        self.slider_vars["el_y_deg"].set(mapped["el_y"])
+        self.slider_vars["m6_pos_deg"].set(mapped["m6"])
+        self._control_dirty = True
+
+    def _camera_loop(self) -> None:
+        cap = None
+        pose = None
+        pose_landmarker = None
+        use_tasks_pose = False
+        preview_enabled = True
+        final_status = "Camera: stopped"
+        try:
+            # Probe common camera indices so USB webcams are picked up reliably.
+            for camera_index in (0, 1, 2):
+                candidate = cv2.VideoCapture(camera_index)
+                if candidate.isOpened():
+                    cap = candidate
+                    break
+                candidate.release()
+
+            if cap is None:
+                final_status = "Camera: open failed"
+                return
+
+            self.root.after(0, lambda: self.camera_status_var.set("Camera: running (press q to close view)"))
+
+            if hasattr(mp, "solutions"):
+                pose = mp.solutions.pose.Pose(
+                    min_detection_confidence=0.5,
+                    min_tracking_confidence=0.5,
+                    model_complexity=1,
+                )
+            else:
+                use_tasks_pose = True
+                from mediapipe.tasks import python as mp_tasks_python
+                from mediapipe.tasks.python import vision as mp_vision
+
+                model_dir = os.path.join(os.path.dirname(__file__), "models")
+                os.makedirs(model_dir, exist_ok=True)
+                model_path = os.path.join(model_dir, "pose_landmarker_lite.task")
+                if not os.path.exists(model_path):
+                    self.root.after(
+                        0,
+                        lambda: self.camera_status_var.set("Camera: downloading pose model..."),
+                    )
+                    urllib.request.urlretrieve(
+                        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+                        model_path,
+                    )
+
+                options = mp_vision.PoseLandmarkerOptions(
+                    base_options=mp_tasks_python.BaseOptions(model_asset_path=model_path),
+                    running_mode=mp_vision.RunningMode.IMAGE,
+                    num_poses=1,
+                    min_pose_detection_confidence=0.5,
+                    min_pose_presence_confidence=0.5,
+                    min_tracking_confidence=0.5,
+                )
+                pose_landmarker = mp_vision.PoseLandmarker.create_from_options(options)
+
+            last_no_pose_ui_update = 0.0
+            while self.camera_running:
+                ok, frame = cap.read()
+                if not ok:
+                    continue
+
+                if self.camera_mirror_enabled:
+                    frame = cv2.flip(frame, 1)
+
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                landmarks = None
+
+                if use_tasks_pose:
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    result = pose_landmarker.detect(mp_image)
+                    if result.pose_landmarks:
+                        landmarks = result.pose_landmarks[0]
+                else:
+                    result = pose.process(rgb)
+                    if result.pose_landmarks is not None:
+                        landmarks = result.pose_landmarks.landmark
+
+                if landmarks is not None:
+                    raw_angles = self._compute_right_arm_angles(landmarks)
+                    angles = self._smooth_camera_angles(raw_angles)
+                    mapped = self._map_camera_angles(angles)
+
+                    if self.camera_overlay_enabled:
+                        self._draw_arm_debug_overlay(frame, landmarks, angles, mapped)
+
+                    info = (
+                        f"Camera: yaw={angles['shoulder_yaw']:+.1f} pitch={angles['shoulder_pitch']:+.1f} "
+                        f"elbow={angles['elbow_flex']:.1f} wrist={angles['wrist_flex']:.1f} roll={angles['forearm_roll']:+.1f}"
+                    )
+                    self.root.after(0, lambda s=info: self.camera_status_var.set(s))
+                    self.root.after(
+                        0,
+                        lambda r=dict(raw_angles), s=dict(angles), m=dict(mapped): self._update_camera_debug_ui(r, s, m),
+                    )
+
+                    if self.camera_apply_enabled:
+                        self.root.after(0, lambda a=dict(angles): self._apply_camera_angles(a))
+                else:
+                    now_t = time.time()
+                    if (now_t - last_no_pose_ui_update) >= 0.25:
+                        last_no_pose_ui_update = now_t
+                        self.root.after(0, lambda: self._set_camera_debug_text("No pose landmarks detected"))
+
+                if preview_enabled:
+                    try:
+                        cv2.imshow("GF3 Camera Arm Tracker", frame)
+                        key = cv2.waitKey(1) & 0xFF
+                        if key == ord("q"):
+                            self.camera_running = False
+                            break
+                    except Exception as exc:
+                        preview_enabled = False
+                        self.root.after(
+                            0,
+                            lambda e=str(exc): self.camera_status_var.set(
+                                f"Camera: running (preview disabled: {e})"
+                            ),
+                        )
+        except Exception as exc:
+            final_status = f"Camera error: {exc}"
+        finally:
+            if pose is not None:
+                try:
+                    pose.close()
+                except Exception:
+                    pass
+            if pose_landmarker is not None:
+                try:
+                    pose_landmarker.close()
+                except Exception:
+                    pass
+            if cap is not None:
+                cap.release()
+            try:
+                cv2.destroyWindow("GF3 Camera Arm Tracker")
+            except Exception:
+                pass
+            self.camera_running = False
+            self.root.after(0, lambda s=final_status: self.camera_status_var.set(s))
+
     def _usb_stop(self) -> None:
         self._send_line("USBSTOP")
 
@@ -1085,6 +1892,19 @@ class GF3UsbControlGui:
             f"Engage Mask: {int(self.latest.get('engage_mask', 0))}\n",
             "muted",
         )
+
+        m23_faulted = (int(self.latest.get("m2_fault", 0)) != 0) or (int(self.latest.get("m3_fault", 0)) != 0)
+        m45_faulted = (int(self.latest.get("m4_fault", 0)) != 0) or (int(self.latest.get("m5_fault", 0)) != 0)
+        self.fault_text.insert(
+            tk.END,
+            f"DIFF M2/M3: {'STOPPED (FAULT)' if m23_faulted else 'RUNNING'}\n",
+            "fault" if m23_faulted else "ok",
+        )
+        self.fault_text.insert(
+            tk.END,
+            f"DIFF M4/M5: {'STOPPED (FAULT)' if m45_faulted else 'RUNNING'}\n",
+            "fault" if m45_faulted else "ok",
+        )
         self.fault_text.insert(tk.END, "-" * 70 + "\n", "muted")
 
         fault_codes_seen = set()
@@ -1151,6 +1971,7 @@ def main() -> None:
     app = GF3UsbControlGui(root)
 
     def on_close() -> None:
+        app._stop_camera_tracker()
         app._disconnect()
         root.destroy()
 

@@ -247,7 +247,22 @@ void updateXBeeControl() {
       controlSingleMotor(m1_config, can_bus1, false);
     }
     
-    if (checkAndClearMotorFault(1, can_bus1) && checkAndClearMotorFault(2, can_bus1)) {
+    bool f1_ok = checkAndClearMotorFault(1, can_bus1);
+    bool f2_ok = checkAndClearMotorFault(2, can_bus1);
+    if (!f1_ok || !f2_ok) {
+      // Safety: if either shoulder differential motor is faulted, stop both motors.
+      motors[1]->MakeStop();
+      motors[2]->MakeStop();
+      static unsigned long lastShoulderFaultLog = 0;
+      if (millis() - lastShoulderFaultLog > 500) {
+        lastShoulderFaultLog = millis();
+        Serial.print(F("[M23-SKIP] fault check: M2_ok="));
+        Serial.print(f1_ok);
+        Serial.print(F(" M3_ok="));
+        Serial.println(f2_ok);
+      }
+    }
+    if (f1_ok && f2_ok) {
       controlDifferentialJoint(shoulder_config, can_bus1, false);  // M2/M3
     }
     

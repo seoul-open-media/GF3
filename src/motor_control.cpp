@@ -152,6 +152,12 @@ bool controlDifferentialJoint(
     int m1_fault = static_cast<int>(m1_vals.fault);
     int m2_fault = static_cast<int>(m2_vals.fault);
     if (m1_fault != 0 || m2_fault != 0) {
+        // Safety: any fault in a differential pair must stop that pair immediately.
+        motors[m1_id]->MakeStop();
+        motors[m2_id]->MakeStop();
+        can_bus.poll();
+        motorSettled[m1_id] = false;
+        motorSettled[m2_id] = false;
         if (log_this_cycle) {
             Serial.print(F("  [DIFF M"));
             Serial.print(m1_id + 1);
@@ -166,6 +172,14 @@ bool controlDifferentialJoint(
             Serial.print(F("="));
             Serial.println(m2_fault);
         }
+        if (m1_id == 1 && m2_id == 2) {
+            displayStatus("ERR M23 FAULT");
+        } else if (m1_id == 3 && m2_id == 4) {
+            displayStatus("ERR M45 FAULT");
+        } else {
+            displayStatus("ERR DIFF FAULT");
+        }
+        return false;
     }
     
     float m1_pos_raw = m1_vals.abs_position;
