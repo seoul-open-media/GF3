@@ -1,0 +1,89 @@
+GF3 Test GUI Workshop Manual (Korean)
+
+목적
+- 워크숍 참여자가 저장소를 내려받아 테스트 GUI를 실행할 수 있도록 안내합니다.
+- 대상 GUI: Host/usb_control_gui.py
+
+권장 환경
+- OS: Ubuntu 22.04+ (권장), macOS 13+, Windows 10/11
+- Python: 3.11 권장 (3.10~3.12 권장)
+  - 주의: MediaPipe 호환성 때문에 3.13은 권장하지 않습니다.
+- USB 케이블로 보드 연결 가능해야 함
+
+1) 저장소 다운로드
+- Git 사용 가능 시:
+  git clone <REPO_URL>
+  cd GF3
+- Git이 없으면 ZIP 다운로드 후 압축 해제, 폴더로 이동
+
+2) Python 가상환경 생성
+Linux/macOS:
+  python3.11 -m venv .venv
+  source .venv/bin/activate
+
+Windows PowerShell:
+  py -3.11 -m venv .venv
+  .\.venv\Scripts\Activate.ps1
+
+3) 필수 패키지 설치
+- 아래 명령 1회 실행:
+  python -m pip install --upgrade pip
+  pip install pyserial matplotlib opencv-python mediapipe
+
+4) GUI 실행
+- 저장소 루트(GF3)에서:
+  python Host/usb_control_gui.py
+
+정상 실행 시
+- GF3 USB Wired Control 창이 열립니다.
+- Port 목록에서 보드 포트를 선택 후 Connect 클릭
+- Camera Arm Tracker 버튼으로 카메라 추적 창 실행
+
+5) 카메라 트래커 사용
+- Camera Arm Tracker 창에서 Start Camera 클릭
+- 처음 실행 시 pose 모델 파일을 자동 다운로드할 수 있습니다.
+- Mapping Ranges 패널에서 축별 Min/Max와 매핑 파라미터를 직접 조정 가능
+
+6) 기본 사용 순서 (워크숍 권장)
+1. 보드 연결
+2. GUI 실행
+3. 포트 선택 후 Connect
+4. Camera Arm Tracker 열기
+5. Start Camera
+6. Apply To Robot ON/OFF로 동작 확인
+7. Smoothing과 Mapping Ranges 튜닝
+
+7) 자주 발생하는 문제 해결
+A. 실행 즉시 종료됨 (Exit code 1)
+- 원인 대부분: Python 버전/패키지 문제
+- 해결:
+  1) python --version 확인 (3.11 권장)
+  2) 새 가상환경 재생성
+  3) 패키지 재설치
+
+B. 카메라 창이 안 뜸 / 의존성 오류
+- 아래 설치 확인:
+  pip install opencv-python mediapipe
+
+C. 시리얼 포트가 안 보임
+- 케이블 재연결, 권한 확인, Refresh 클릭
+- Linux에서 권한 문제 시:
+  sudo usermod -a -G dialout $USER
+  (로그아웃/로그인 필요)
+
+D. 값이 너무 튀거나 범위가 안 맞음
+- Camera Arm Tracker의 Smoothing 증가
+- Mapping Ranges에서 축별 Min/Max, Gain, Scale 조정
+
+8) (선택) 펌웨어 빌드
+- PlatformIO가 설치된 경우:
+  ~/.platformio/penv/bin/platformio run
+
+- 업로드는 운영진 지침에 따라 진행하세요.
+
+9) 워크숍 운영 팁
+- 참가자 PC 사양 차이를 줄이기 위해 Python 3.11 통일 권장
+- 네트워크가 불안정하면 모델 다운로드가 지연될 수 있으므로 사전 실행 권장
+- 실습 시작 전, 포트 연결/카메라 권한을 먼저 확인
+
+끝.

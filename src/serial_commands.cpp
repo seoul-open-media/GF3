@@ -18,6 +18,8 @@ namespace {
 bool usbTelemetryEnabled = true;
 unsigned long lastUsbTelemetryMs = 0;
 constexpr unsigned long kUsbTelemetryPeriodMs = 200;
+unsigned long lastUsbCommandMs = 0;
+constexpr unsigned long kUsbCommandTimeoutMs = 400;
 
 float clampf(float v, float lo, float hi) {
   if (v < lo) return lo;
@@ -42,19 +44,21 @@ void applyUsbControlFrame(
     float el_vel,
     float m6_pos_rev,
     float m6_vel) {
+  constexpr float kUsbVelocityScale = 5.0f;
+
   motorTargets[0] = clampf(m1_pos_rev, -0.25f, 0.25f);
-  motorVelocities[0] = clampf(m1_vel, 0.05f, 20.0f);
+  motorVelocities[0] = clampf(m1_vel * kUsbVelocityScale, 0.05f, 20.0f);
 
   motorTargets[1] = clampf(sh_x_rev, -0.2083f, 0.2083f);
   motorTargets[2] = clampf(sh_y_rev, -0.2083f, 0.2083f);
-  motorVelocities[1] = motorVelocities[2] = clampf(sh_vel, 0.05f, 20.0f);
+  motorVelocities[1] = motorVelocities[2] = clampf(sh_vel * kUsbVelocityScale, 0.05f, 20.0f);
 
   motorTargets[3] = clampf(el_x_rev, -0.2083f, 0.2083f);
   motorTargets[4] = clampf(el_y_rev, 0.0f, 0.2778f);
-  motorVelocities[3] = motorVelocities[4] = clampf(el_vel, 0.05f, 960.0f);
+  motorVelocities[3] = motorVelocities[4] = clampf(el_vel * kUsbVelocityScale, 0.05f, 960.0f);
 
   motorTargets[5] = clampf(m6_pos_rev, -0.25f, 0.25f);
-  motorVelocities[5] = clampf(m6_vel, 0.05f, 20.0f);
+  motorVelocities[5] = clampf(m6_vel * kUsbVelocityScale, 0.05f, 20.0f);
 
   clearSettledFlags();
   xbeeControlActive = true;
@@ -180,10 +184,14 @@ void stopAllMotorsAndDisableControl() {
 }  // namespace
 
 void initSerialCommands() {
-  // No initialization needed for now
+  lastUsbCommandMs = millis();
 }
 
 void processSerialCommands() {
+  if (xbeeControlActive && (millis() - lastUsbCommandMs > kUsbCommandTimeoutMs)) {
+    stopAllMotorsAndDisableControl();
+  }
+
   String val = "";
   
   // Check for pending command from XBee
@@ -229,6 +237,7 @@ void processSerialCommands() {
                &sh_x, &sh_y, &sh_vel,
                &el_x, &el_y, &el_vel,
                &m6_pos, &m6_vel) == 10) {
+      lastUsbCommandMs = millis();
       applyUsbControlFrame(
           m1_pos, m1_vel,
           sh_x, sh_y, sh_vel,
@@ -255,6 +264,7 @@ void processSerialCommands() {
       Serial.println(all_on ? 1 : 0);
     }
     else if (val == "USBENABLE") {
+      lastUsbCommandMs = millis();
       xbeeControlActive = true;
       Serial.println(F("OK USBENABLE"));
     }

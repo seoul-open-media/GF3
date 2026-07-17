@@ -66,6 +66,14 @@ From project root:
 python3 Host/usb_control_gui.py
 ```
 
+Automatic logging run (recommended for debugging):
+
+```bash
+Host/run_gui_with_auto_log.sh
+```
+
+This creates per-run logs in `Host/logs/gui_session_YYYYMMDD_HHMMSS.log`.
+
 Then:
 1. Select serial port (for example `/dev/ttyACM0`)
 2. Click Connect
@@ -76,3 +84,16 @@ Then:
 - Position sliders are in degrees in GUI, converted to revolutions before sending.
 - Elbow Axis2 range is 0 to 100 deg.
 - This GUI expects firmware with XBee parser disabled in main loop and USB command support enabled.
+
+## Log Analysis
+Analyze the latest GUI session log:
+
+```bash
+python3 Host/analyze_gui_session_log.py
+```
+
+Analyze a specific log file:
+
+```bash
+python3 Host/analyze_gui_session_log.py --log Host/logs/gui_session_YYYYMMDD_HHMMSS.log
+```

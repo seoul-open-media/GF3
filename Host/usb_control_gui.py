@@ -6,6 +6,7 @@ import sys
 import importlib
 import os
 import urllib.request
+from datetime import datetime
 from collections import deque
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -151,6 +152,16 @@ class GF3UsbControlGui:
         self.rx_stat_count = 0
         self.rx_other_count = 0
         self.last_rx_other_line = ""
+        self._tx_ctrl_log_counter = 0
+        self._rx_stat_log_counter = 0
+
+        self.log_dir = os.path.join(os.path.dirname(__file__), "logs")
+        os.makedirs(self.log_dir, exist_ok=True)
+        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.log_path = os.path.join(self.log_dir, f"gui_session_{self.session_id}.log")
+        self.log_fp = open(self.log_path, "a", encoding="utf-8", buffering=1)
+        self._log_event("SESSION", f"start pid={os.getpid()} cwd={os.getcwd()}")
+        self._log_event("SESSION", f"python={sys.executable}")
 
         self.timeline_keyframes = []
         self.timeline_playing = False
@@ -216,6 +227,26 @@ class GF3UsbControlGui:
         self.root.after(1000, self._debug_tick)
         self.root.after(500, self._plot_tick)
         self.root.after(700, self._fault_tick)
+
+    def _log_event(self, tag: str, message: str) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        line = f"{ts} [{tag}] {message}"
+        print(line, flush=True)
+        if self.log_fp:
+            self.log_fp.write(line + "\n")
+
+    def _close_log(self) -> None:
+        if self.log_fp:
+            try:
+                self._log_event("SESSION", "stop")
+            except Exception:
+                pass
+            try:
+                self.log_fp.flush()
+                self.log_fp.close()
+            except Exception:
+                pass
+            self.log_fp = None
 
     def _build_ui(self) -> None:
         top = ttk.Frame(self.root, padding=8)
@@ -448,6 +479,7 @@ class GF3UsbControlGui:
         try:
             self.serial_port = serial.Serial(port, self.baud_var.get(), timeout=0.1)
             self.status_var.set(f"Connected: {port}")
+            self._log_event("CONN", f"connected port={port} baud={self.baud_var.get()}")
             self.connect_btn.configure(text="Disconnect")
             self.reader_running = True
             self.reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
@@ -460,10 +492,12 @@ class GF3UsbControlGui:
             self._control_dirty = True
         except Exception as exc:
             self.serial_port = None
+            self._log_event("ERR", f"connect_failed {exc}")
             messagebox.showerror("Connection Error", str(exc))
 
     def _disconnect(self) -> None:
         self.reader_running = False
+        self._log_event("CONN", "disconnect_requested")
         if self.serial_port:
             try:
                 self._send_line("USBSTOP")
@@ -477,6 +511,32 @@ class GF3UsbControlGui:
         self.status_var.set("Disconnected")
         self.connect_btn.configure(text="Connect")
         self.last_stat_rx = 0.0
+        self._log_event("CONN", "disconnected")
+
+    def _handle_connection_lost(self, reason: str) -> None:
+        def finalize_disconnect() -> None:
+            if self.serial_port is None and not self.reader_running:
+                return
+
+            self.reader_running = False
+            if self.serial_port:
+                try:
+                    self.serial_port.close()
+                except Exception:
+                    pass
+
+            self.serial_port = None
+            self.status_var.set(f"Disconnected: {reason}")
+            self.connect_btn.configure(text="Connect")
+            self.last_stat_rx = 0.0
+            self._log_event("ERR", reason)
+            self._log_event("CONN", "disconnected_unexpected")
+            self._close_log()
+
+        if threading.current_thread() is threading.main_thread():
+            finalize_disconnect()
+        else:
+            self.root.after(0, finalize_disconnect)
 
     def _send_line(self, line: str) -> bool:
         if not self.serial_port:
@@ -485,13 +545,19 @@ class GF3UsbControlGui:
             self.serial_port.write((line + "\n").encode("utf-8"))
             if line.startswith("USBCTRL"):
                 self.tx_ctrl_count += 1
+                self._tx_ctrl_log_counter += 1
+                if self._tx_ctrl_log_counter % 20 == 0:
+                    self._log_event("TX", line)
             else:
                 self.tx_other_count += 1
+                self._log_event("TX", line)
             return True
         except Exception as exc:
             self.last_tx_error = str(exc)
             self.last_tx_error_time = time.time()
             self.status_var.set(f"TX error: {exc}")
+            self._log_event("ERR", f"tx_failed line={line} err={exc}")
+            self._handle_connection_lost(f"connection_lost tx_error={exc}")
             return False
 
     def _center_pose(self) -> None:
@@ -1748,7 +1814,8 @@ class GF3UsbControlGui:
         while self.reader_running and self.serial_port:
             try:
                 line = self.serial_port.readline().decode("utf-8", errors="replace").strip()
-            except Exception:
+            except Exception as exc:
+                self._handle_connection_lost(f"connection_lost reader_loop_exception={exc}")
                 break
 
             if not line:
@@ -1759,6 +1826,7 @@ class GF3UsbControlGui:
             else:
                 self.rx_other_count += 1
                 self.last_rx_other_line = line
+                self._log_event("RX_OTHER", line)
 
     def _handle_usbstat_line(self, line: str) -> None:
         tokens = line.split()
@@ -1778,8 +1846,24 @@ class GF3UsbControlGui:
         self.latest = parsed
         self.last_stat_rx = time.time()
         self.rx_stat_count += 1
+        self._rx_stat_log_counter += 1
         t = parsed.get("ms", 0.0) / 1000.0
         self.time_history.append(t)
+
+        if self._rx_stat_log_counter % 10 == 0:
+            self._log_event(
+                "RX_STAT",
+                (
+                    f"active={int(parsed.get('active', 0))} "
+                    f"engage={int(parsed.get('engage_mask', 0))} "
+                    f"m2_pos={parsed.get('m2_pos', 0.0):+.4f} "
+                    f"m3_pos={parsed.get('m3_pos', 0.0):+.4f} "
+                    f"m2_vel={parsed.get('m2_vel', 0.0):+.4f} "
+                    f"m3_vel={parsed.get('m3_vel', 0.0):+.4f} "
+                    f"m2_fault={int(parsed.get('m2_fault', 0))} "
+                    f"m3_fault={int(parsed.get('m3_fault', 0))}"
+                ),
+            )
 
         for m in range(1, 7):
             self.data_history[m]["pos"].append(parsed.get(f"m{m}_pos", 0.0))
@@ -1969,10 +2053,12 @@ class GF3UsbControlGui:
 def main() -> None:
     root = tk.Tk()
     app = GF3UsbControlGui(root)
+    print(f"[SESSION] GUI log file: {app.log_path}", flush=True)
 
     def on_close() -> None:
         app._stop_camera_tracker()
         app._disconnect()
+        app._close_log()
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
